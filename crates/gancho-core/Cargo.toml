@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 cmpv2 = "0.2"
 cms = "0.2"
-der = { version = "0.7", features = ["oid", "alloc"] }
+der = { version = "0.7", features = ["oid", "alloc", "pem"] }
 lopdf = { version = "0.45", default-features = false }
 rsa = { version = "0.9", features = ["sha2"] }
 sha1 = { version = "0.10", features = ["oid"] }
@@ -15,6 +15,7 @@ thiserror = "2.0.21"
 ureq = { version = "3.1", optional = true }
 webpki-root-certs = "1"
 x509-cert = "0.2"
+x509-ocsp = "0.2"
 x509-tsp = "0.1"
 
 [features]

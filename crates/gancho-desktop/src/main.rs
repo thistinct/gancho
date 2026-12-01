@@ -1,7 +1,8 @@
-//! Gancho desktop: pick (or drop, or "Open with Gancho") one or more PDFs,
-//! enter the PIN once, sign them with the cédula; or check the signatures in
-//! a PDF. The window is plain HTML in `ui/`; everything that touches the
-//! card or the files runs here.
+//! Gancho desktop: pick (or drop, or "Open with Gancho") one or more files,
+//! enter the PIN once, sign them with the cédula (inside the PDF for PDFs, a
+//! separate `.p7s` for anything else); or check the signatures in a PDF or
+//! a `.p7s`. The window is plain HTML in `ui/`;
+//! everything that touches the card or the file runs here.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,10 +13,15 @@ use gancho_card::native::{self, NativeError, NativeSigner, PinStatus};
 use gancho_core::Signer;
 use gancho_core::appearance::Appearance;
 use gancho_core::ca::{self, CertificateSummary};
+use gancho_core::cades::{DetachedOptions, looks_like_pdf, sign_detached};
 use gancho_core::cms::CmsError;
-use gancho_core::pdf::{PdfError, SignOptions, sign_pdf_timestamped};
+use gancho_core::ltv::LtvError;
+use gancho_core::pdf::{PdfError, SignOptions, sign_pdf_lt, sign_pdf_timestamped};
+use gancho_core::revocation::{HttpFetch, Status};
 use gancho_core::tsp::{HttpTsa, TimestampAuthority};
-use gancho_core::verify::{SignatureReport, format_utc, parse_pdf_date, verify_pdf};
+use gancho_core::verify::{
+    SignatureReport, VerifyError, format_utc, parse_pdf_date, verify_detached, verify_pdf,
+};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager};
@@ -28,6 +34,10 @@ type Result<T> = std::result::Result<T, UiError>;
 struct UiError {
     message: String,
     details: Option<String>,
+    /// Another file the window should ask for and retry with: "signature"
+    /// (the `.p7s`) or "data" (the file that was signed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    need: Option<&'static str>,
 }
 
 impl UiError {
@@ -37,6 +47,14 @@ impl UiError {
         Self {
             message: message.into(),
             details: Some(details),
+            need: None,
+        }
+    }
+
+    fn needs(need: &'static str, message: &str) -> Self {
+        Self {
+            need: Some(need),
+            ..message.into()
         }
     }
 }
@@ -46,6 +64,7 @@ impl From<String> for UiError {
         Self {
             message,
             details: None,
+            need: None,
         }
     }
 }
@@ -119,8 +138,17 @@ struct SignRequest {
     reason: Option<String>,
     location: Option<String>,
     visible: bool,
-    /// Timestamp server URL, when wanted.
+    /// Where the user placed the box: 1-based page and `[x1, y1, x2, y2]`
+    /// in PDF points, the same for every PDF of a batch. Without a page the
+    /// box goes on the last page; without a rect, in the default spot.
+    page: Option<u32>,
+    rect: Option<[f32; 4]>,
+    /// Timestamp server URL when the time should be certified by it;
+    /// otherwise the computer's clock is used.
     tsa: Option<String>,
+    /// Store revocation data for long-term validity.
+    #[serde(default)]
+    lt: bool,
 }
 
 #[derive(Deserialize)]
@@ -129,11 +157,15 @@ struct SignFile {
     output: PathBuf,
 }
 
-/// How one file of a batch went: `saved` when it was signed, `error` when not.
+/// How one file of a batch went: `saved` when it was signed, `error` when
+/// not.
 #[derive(Serialize)]
 struct Signed {
     input: PathBuf,
     saved: Option<PathBuf>,
+    /// Problems with optional extras (for example the validation data of
+    /// an earlier signer), in plain Spanish.
+    notes: Vec<String>,
     error: Option<UiError>,
 }
 
@@ -204,21 +236,50 @@ fn card_view(
     }
 }
 
-/// `contrato.pdf` → `contrato-firmado.pdf`, in `folder` or else next to it.
+#[derive(Serialize)]
+struct Output {
+    path: PathBuf,
+    /// The input is a PDF and gets the signature inside it; otherwise the
+    /// output is a separate `.p7s` signature.
+    pdf: bool,
+}
+
+/// `contrato.pdf` → `contrato-firmado.pdf`, or for any other file
+/// `contrato.docx` → `contrato.docx.p7s`, in `folder` or else next to it.
 #[tauri::command]
-fn default_output(input: PathBuf, folder: Option<PathBuf>) -> PathBuf {
-    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
-    let name = format!("{stem}-firmado.pdf");
-    match folder {
-        Some(dir) => dir.join(name),
-        None => input.with_file_name(name),
-    }
+fn default_output(input: PathBuf, folder: Option<PathBuf>) -> Output {
+    let pdf = is_pdf_file(&input);
+    let path = if pdf {
+        let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+        input.with_file_name(format!("{stem}-firmado.pdf"))
+    } else {
+        p7s_path(&input)
+    };
+    let path = match (folder, path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path,
+    };
+    Output { path, pdf }
+}
+
+fn is_pdf_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(1024);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(1024).read_to_end(&mut head))
+        .is_ok_and(|_| looks_like_pdf(&head))
+}
+
+fn p7s_path(input: &Path) -> PathBuf {
+    let mut name = input.as_os_str().to_owned();
+    name.push(".p7s");
+    PathBuf::from(name)
 }
 
 /// Signs every file with one PIN entry. `progress` gets the index of each
 /// file as its signing starts. A file that can't be signed doesn't stop the
-/// others, but a card, PIN or timestamp server problem does, since it would
-/// fail them all.
+/// others, but a card, PIN, timestamp server or revocation check problem
+/// does, since it would fail them all.
 #[tauri::command]
 async fn sign(request: SignRequest, progress: Channel<usize>) -> Result<Vec<Signed>> {
     blocking(move || {
@@ -229,58 +290,90 @@ async fn sign(request: SignRequest, progress: Channel<usize>) -> Result<Vec<Sign
         let mut signer = NativeSigner::new(card, &request.pin)?;
         drop(request.pin);
 
+        let chain = ca::issuer_chain(signer.certificate_der(), ca::BUNDLED);
+        let detached_options = DetachedOptions {
+            chain: chain.clone(),
+            ..Default::default()
+        };
         let options = SignOptions {
             reason: non_empty(request.reason),
             location: non_empty(request.location),
-            chain: ca::issuer_chain(signer.certificate_der(), ca::BUNDLED),
-            appearance: request.visible.then(Appearance::default),
+            chain,
+            appearance: request.visible.then(|| Appearance {
+                page: request.page,
+                rect: request.rect.filter(usable_rect),
+            }),
             ..Default::default()
         };
         let mut tsa = non_empty(request.tsa).map(HttpTsa);
         let mut results = Vec::with_capacity(inputs.len());
         let mut stopped = false;
-        for (i, (file, pdf)) in request.files.into_iter().zip(inputs).enumerate() {
+        for (i, (file, input)) in request.files.into_iter().zip(inputs).enumerate() {
+            let mut done = Signed {
+                input: file.input,
+                saved: None,
+                notes: Vec::new(),
+                error: None,
+            };
             if stopped {
-                results.push(Signed {
-                    input: file.input,
-                    saved: None,
-                    error: Some("No se firmó por el error anterior.".into()),
-                });
+                done.error = Some("No se firmó por el error anterior.".into());
+                results.push(done);
                 continue;
             }
             let _ = progress.send(i);
             let tsa = tsa.as_mut().map(|t| t as &mut dyn TimestampAuthority);
-            let outcome = match sign_pdf_timestamped(&pdf, &mut signer, &options, tsa) {
-                Ok(signed) => std::fs::write(&file.output, signed)
-                    .map_err(|e| UiError::with_details("No se pudo guardar el PDF firmado.", e)),
+            let signed = if looks_like_pdf(&input) {
+                if request.lt {
+                    sign_pdf_lt(&input, &mut signer, &options, tsa, &mut HttpFetch)
+                } else {
+                    sign_pdf_timestamped(&input, &mut signer, &options, tsa)
+                        .map(|s| (s, Vec::new()))
+                }
+            } else {
+                sign_detached(&input, &mut signer, &detached_options, tsa)
+                    .map(|s| (s, Vec::new()))
+                    .map_err(PdfError::from)
+            };
+            match signed {
+                Ok((bytes, warnings)) => match std::fs::write(&file.output, bytes) {
+                    Ok(()) => {
+                        for w in &warnings {
+                            eprintln!("gancho: {w}");
+                        }
+                        if !warnings.is_empty() {
+                            done.notes.push(
+                                "No se pudo guardar el estado de todos los certificados (por \
+                                ejemplo, el de una firma anterior o el del sello de tiempo). El \
+                                de tu firma sí quedó guardado."
+                                    .to_owned(),
+                            );
+                        }
+                        done.saved = Some(file.output);
+                    }
+                    Err(e) => {
+                        done.error = Some(UiError::with_details(
+                            "No se pudo guardar el archivo firmado.",
+                            e,
+                        ));
+                    }
+                },
                 Err(e) => {
                     stopped = fails_every_file(&e);
-                    Err(sign_error(e))
+                    done.error = Some(sign_error(e));
                 }
-            };
-            results.push(match outcome {
-                Ok(()) => Signed {
-                    input: file.input,
-                    saved: Some(file.output),
-                    error: None,
-                },
-                Err(e) => Signed {
-                    input: file.input,
-                    saved: None,
-                    error: Some(e),
-                },
-            });
+            }
+            results.push(done);
         }
         Ok(results)
     })
     .await
 }
 
-/// Reads every PDF of a batch, refusing outputs that would overwrite an
+/// Reads every file of a batch, refusing outputs that would overwrite an
 /// original or each other.
 fn read_inputs(files: &[SignFile]) -> Result<Vec<Vec<u8>>> {
     if files.is_empty() {
-        return Err("Elegí al menos un PDF.".into());
+        return Err("Elegí al menos un archivo.".into());
     }
     for (i, f) in files.iter().enumerate() {
         if files.iter().any(|other| same_file(&other.input, &f.output)) {
@@ -295,7 +388,7 @@ fn read_inputs(files: &[SignFile]) -> Result<Vec<Vec<u8>>> {
             .any(|other| same_file(&other.output, &f.output))
         {
             return Err(format!(
-                "Dos PDFs se guardarían como {}. Elegí otra carpeta o quitá uno.",
+                "Dos archivos se guardarían como {}. Elegí otra carpeta o quitá uno.",
                 file_name(&f.output)
             )
             .into());
@@ -319,22 +412,52 @@ fn file_name(p: &Path) -> String {
 }
 
 fn fails_every_file(e: &PdfError) -> bool {
-    matches!(e, PdfError::Cms(CmsError::Sign(_) | CmsError::Timestamp(_)))
+    matches!(
+        e,
+        PdfError::Cms(CmsError::Sign(_) | CmsError::Timestamp(_)) | PdfError::Ltv(_)
+    )
 }
 
 fn sign_error(e: PdfError) -> UiError {
-    match &e {
-        PdfError::Cms(CmsError::Timestamp(_)) => UiError::with_details(
-            "No se pudo obtener el sello de tiempo. Revisá la conexión a internet o probá sin sello.",
-            e,
+    let message = match &e {
+        PdfError::Ltv(LtvError::Revoked { at, .. }) => format!(
+            "Tu certificado fue revocado el {}. No se puede usar para firmar.",
+            &format_utc(*at)[..10]
         ),
-        PdfError::Cms(CmsError::Sign(_)) => UiError::with_details(
-            "La cédula no pudo firmar. Sacala del lector, volvé a ponerla y probá de nuevo.",
-            e,
-        ),
-        PdfError::Encrypted => UiError::with_details("El PDF está protegido con contraseña.", e),
-        _ => UiError::with_details("No se pudo firmar el PDF.", e),
-    }
+        PdfError::Ltv(_) => "No se pudo consultar si tu certificado está vigente. Revisá la \
+            conexión a internet y probá de nuevo, o firmá sin validez a largo plazo."
+            .to_owned(),
+        PdfError::Cms(CmsError::Timestamp(_)) => "No se pudo obtener el \
+            sello de tiempo. Revisá la conexión a internet y probá de nuevo, o usá la hora de \
+            esta computadora."
+            .to_owned(),
+        PdfError::Certified => "El autor certificó este PDF sin permitir cambios, así que no se \
+            puede firmar de nuevo."
+            .to_owned(),
+        PdfError::Cms(CmsError::Sign(_)) => "La cédula no pudo firmar. Sacala del lector, \
+            volvé a ponerla y probá de nuevo."
+            .to_owned(),
+        PdfError::Encrypted => "El PDF está protegido con contraseña.".to_owned(),
+        _ => "No se pudo firmar el archivo.".to_owned(),
+    };
+    UiError::with_details(&message, e)
+}
+
+/// A box the window could have produced: finite, not inverted, and big
+/// enough to hold text.
+fn usable_rect([x1, y1, x2, y2]: &[f32; 4]) -> bool {
+    [x1, y1, x2, y2].iter().all(|v| v.is_finite()) && x2 - x1 >= 10.0 && y2 - y1 >= 10.0
+}
+
+/// The PDF's bytes, for the page preview where the signature is placed.
+#[tauri::command]
+async fn read_pdf(path: PathBuf) -> Result<tauri::ipc::Response> {
+    blocking(move || {
+        std::fs::read(&path)
+            .map(tauri::ipc::Response::new)
+            .map_err(|e| UiError::with_details("No se pudo abrir el PDF.", e))
+    })
+    .await
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -344,16 +467,66 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Checks the signatures in a PDF, or a detached signature. For the
+/// latter `path` is either the `.p7s` or the signed file, and `other` the
+/// counterpart the window asked for when it could not be found next to it.
 #[tauri::command]
-async fn verify(path: PathBuf) -> Result<Vec<Check>> {
+async fn verify(path: PathBuf, other: Option<PathBuf>) -> Result<Vec<Check>> {
     blocking(move || {
-        let pdf = std::fs::read(&path)
-            .map_err(|e| UiError::with_details("No se pudo abrir el PDF.", e))?;
-        let reports = verify_pdf(&pdf, &[], &[])
-            .map_err(|e| UiError::with_details("No se pudo leer el PDF.", e))?;
-        Ok(reports.iter().map(check_view).collect())
+        let bytes = read(&path)?;
+        if other.is_none() && looks_like_pdf(&bytes) {
+            let reports = verify_pdf(&bytes, &[], &[])
+                .map_err(|e| UiError::with_details("No se pudo leer el PDF.", e))?;
+            // A PDF without signatures inside may have a `.p7s` next to it.
+            if !reports.is_empty() || !p7s_path(&path).is_file() {
+                return Ok(reports.iter().map(check_view).collect());
+            }
+        }
+
+        let (sig_path, signature, data) = if is_signature_name(&path) {
+            let data = other.or_else(|| {
+                let original = path.with_extension("");
+                original.is_file().then_some(original)
+            });
+            (path, bytes, data.as_deref().map(read).transpose()?)
+        } else {
+            let sig_path = other.unwrap_or_else(|| p7s_path(&path));
+            if !sig_path.is_file() {
+                return Err(UiError::needs(
+                    "signature",
+                    "No se encontró la firma de este archivo. Elegí el archivo .p7s.",
+                ));
+            }
+            (sig_path.clone(), read(&sig_path)?, Some(bytes))
+        };
+        let report = match verify_detached(&signature, data.as_deref(), &[], &[]) {
+            Ok(r) => r,
+            Err(VerifyError::NoContent) => {
+                return Err(UiError::needs(
+                    "data",
+                    "Elegí el archivo que se firmó con esta firma.",
+                ));
+            }
+            Err(e) => return Err(UiError::with_details("No se pudo leer la firma.", e)),
+        };
+        let mut check = check_view(&report);
+        check.field = sig_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        Ok(vec![check])
     })
     .await
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| UiError::with_details("No se pudo abrir el archivo.", e))
+}
+
+/// `.p7s` and the other names detached CMS signatures go by.
+fn is_signature_name(path: &Path) -> bool {
+    path.extension().is_some_and(|e| {
+        ["p7s", "p7m", "p7b", "sig"].contains(&e.to_string_lossy().to_lowercase().as_str())
+    })
 }
 
 fn check_view(r: &SignatureReport) -> Check {
@@ -367,10 +540,20 @@ fn check_view(r: &SignatureReport) -> Check {
         Err(e) => note(false, format!("Firma inválida: {e}.")),
     }
     if r.integrity.is_ok() {
-        if !r.covers_whole_file {
+        if !r.covers_whole_file && r.changes_after.is_empty() {
             note(
                 true,
-                "Se agregó contenido después de esta firma (por ejemplo, otra firma).".into(),
+                "Después de esta firma solo se agregaron otras firmas o datos de validación."
+                    .into(),
+            );
+        }
+        if !r.changes_after.is_empty() {
+            note(
+                false,
+                format!(
+                    "El documento se modificó después de esta firma: {}.",
+                    r.changes_after.join(", ")
+                ),
             );
         }
         if r.trusted {
@@ -406,6 +589,32 @@ fn check_view(r: &SignatureReport) -> Check {
                 ),
                 (Err(e), _) => note(false, format!("Sello de tiempo inválido: {e}.")),
             }
+        } else {
+            note(
+                true,
+                "La hora es la de la computadora de quien firmó (sin sello de tiempo).".into(),
+            );
+        }
+        if r.revoked {
+            note(
+                false,
+                "El certificado estaba revocado cuando se firmó.".into(),
+            );
+        } else if r.revocation.iter().any(|x| {
+            x.finding
+                .is_some_and(|f| matches!(f.status, Status::Revoked(_)))
+        }) {
+            note(
+                true,
+                "El certificado fue revocado después de firmar; la firma sigue valiendo.".into(),
+            );
+        }
+        if r.long_term() {
+            note(
+                true,
+                "Validez a largo plazo: el PDF guarda el estado de los certificados al firmar."
+                    .into(),
+            );
         }
     }
     notes.sort_by_key(|n| n.ok);
@@ -423,31 +632,27 @@ fn check_view(r: &SignatureReport) -> Check {
     }
 }
 
-/// PDFs handed to Gancho by the system ("Open with", double click, or a
+/// Files handed to Gancho by the system ("Open with", double click, or a
 /// second launch) that the window hasn't picked up yet.
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Queues the PDFs among `paths` and tells the window to pick them up. The
-/// window also asks once at startup, so files that arrive before it is
+/// Queues the files among `paths` and tells the window to pick them up.
+/// The window also asks once at startup, so files that arrive before it is
 /// ready are not lost.
 fn open_files(app: &AppHandle, paths: impl IntoIterator<Item = PathBuf>) {
-    let pdfs: Vec<PathBuf> = paths.into_iter().filter(|p| is_pdf(p)).collect();
-    if pdfs.is_empty() {
+    let files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+    if files.is_empty() {
         return;
     }
     OPENED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .extend(pdfs);
+        .extend(files);
     let _ = app.emit("opened-files", ());
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
-}
-
-fn is_pdf(p: &Path) -> bool {
-    p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
 /// File arguments from a launch, resolved against the launch's folder.
@@ -488,6 +693,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             card,
             default_output,
+            read_pdf,
             sign,
             take_opened_files,
             verify
@@ -531,6 +737,76 @@ mod tests {
             "La cédula no responde. Sacala del lector, volvé a ponerla y tocá Actualizar."
         );
         assert!(e.details.unwrap().contains("YubiKey"));
+    }
+
+    /// A `.p7s` pair is found next to each other, and the window is asked
+    /// for whichever half is missing.
+    #[test]
+    fn finds_or_asks_for_the_other_half() {
+        use std::process::Command;
+        if Command::new("openssl").arg("version").output().is_err() {
+            eprintln!("skipping: openssl not installed");
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gancho-core/tests/fixtures");
+        let dir = std::env::temp_dir().join(format!("gancho-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("solo")).unwrap();
+        let data = dir.join("nota.txt");
+        std::fs::write(&data, "hola").unwrap();
+        let ok = Command::new("openssl")
+            .args([
+                "cms", "-sign", "-binary", "-outform", "DER", "-md", "sha256", "-in",
+            ])
+            .arg(&data)
+            .arg("-signer")
+            .arg(fixtures.join("chain-leaf.der"))
+            .arg("-inkey")
+            .arg(fixtures.join("chain-leaf-key.pem"))
+            .arg("-out")
+            .arg(dir.join("nota.txt.p7s"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let run = |path: PathBuf, other: Option<PathBuf>| {
+            tauri::async_runtime::block_on(verify(path, other))
+        };
+
+        for path in [data.clone(), dir.join("nota.txt.p7s")] {
+            let checks = run(path, None).unwrap();
+            assert_eq!(checks[0].field.as_deref(), Some("nota.txt.p7s"));
+            // Intact, but the test CA is not a trusted root.
+            assert!(
+                checks[0]
+                    .notes
+                    .iter()
+                    .any(|n| n.ok && n.text.contains("no fue modificado"))
+            );
+            assert!(!checks[0].valid);
+        }
+
+        std::fs::copy(&data, dir.join("solo/nota.txt")).unwrap();
+        std::fs::copy(dir.join("nota.txt.p7s"), dir.join("solo/firma.p7s")).unwrap();
+        let e = run(dir.join("solo/nota.txt"), None).err().unwrap();
+        assert_eq!(e.need, Some("signature"));
+        let e = run(dir.join("solo/firma.p7s"), None).err().unwrap();
+        assert_eq!(e.need, Some("data"));
+        let checks = run(dir.join("solo/firma.p7s"), Some(dir.join("solo/nota.txt"))).unwrap();
+        assert!(
+            checks[0]
+                .notes
+                .iter()
+                .any(|n| n.text.contains("no fue modificado"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placed_boxes() {
+        assert!(usable_rect(&[36.0, 36.0, 256.0, 106.0]));
+        assert!(!usable_rect(&[256.0, 36.0, 36.0, 106.0]));
+        assert!(!usable_rect(&[36.0, 36.0, 40.0, 106.0]));
+        assert!(!usable_rect(&[f32::NAN, 36.0, 256.0, 106.0]));
     }
 
     #[test]

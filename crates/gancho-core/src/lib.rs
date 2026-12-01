@@ -1,13 +1,17 @@
 //! Signing-device–agnostic core of open-gancho.
 //!
-//! The PDF/PAdES and CMS code lives here and only talks to a [`Signer`], so it
+//! The PDF/PAdES, CAdES (`.p7s`) and CMS code lives here and only talks to a [`Signer`], so it
 //! can be tested with a software key and driven by the cédula in production.
 
 pub mod appearance;
 mod ber;
 pub mod ca;
+pub mod cades;
+mod changes;
 pub mod cms;
+pub mod ltv;
 pub mod pdf;
+pub mod revocation;
 pub mod tsp;
 pub mod verify;
 

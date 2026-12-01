@@ -1,11 +1,15 @@
-//! Checking the signatures in a PDF.
+//! Checking the signatures in a PDF, or a detached `.p7s` signature
+//! over any file.
 //!
 //! For each signature this checks that the signed bytes are intact (the
 //! `/ByteRange` digest matches the CMS `message-digest`, and the CMS
 //! signature verifies with the signer's certificate), whether later
 //! revisions were appended after it, whether the signer's certificate
 //! chains up to a trusted root, and any RFC 3161 signature timestamp.
-//! Revocation (CRL/OCSP) is not checked yet.
+//! With several signatures, the revisions appended after each one are
+//! checked to only add signatures and validation data. Revocation is
+//! checked against the data stored in the PDF (its DSS) for long-term
+//! validation; nothing is fetched from the network.
 
 use cms::cert::CertificateChoices;
 use cms::content_info::ContentInfo;
@@ -14,12 +18,17 @@ use der::asn1::OctetString;
 use der::{Decode, Encode};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use x509_cert::Certificate;
+use x509_cert::time::Time;
 use x509_tsp::TstInfo;
 
 use crate::ber;
 use crate::ca::{self, Hash};
+use crate::changes;
+use crate::ltv::{ValidationData, read_dss};
+use crate::revocation::{self, Finding, Status};
 
 const ID_MESSAGE_DIGEST: &str = "1.2.840.113549.1.9.4";
+const ID_SIGNING_TIME: &str = "1.2.840.113549.1.9.5";
 const ID_RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
 const ID_SIGNATURE_TIME_STAMP_TOKEN: &str = "1.2.840.113549.1.9.16.2.14";
 
@@ -27,6 +36,8 @@ const ID_SIGNATURE_TIME_STAMP_TOKEN: &str = "1.2.840.113549.1.9.16.2.14";
 pub enum VerifyError {
     #[error("could not read the PDF: {0}")]
     Parse(lopdf::Error),
+    #[error("the signature does not include the signed file; give the original file too")]
+    NoContent,
 }
 
 /// Why a signature's (or timestamp's) bytes don't check out.
@@ -64,21 +75,23 @@ pub struct TimestampReport {
 }
 
 impl TimestampReport {
-    fn trusted_time(&self) -> Option<i64> {
+    /// The time, when the token is intact and its authority trusted.
+    pub fn trusted_time(&self) -> Option<i64> {
         (self.integrity.is_ok() && self.trusted)
             .then_some(self.time)
             .flatten()
     }
 }
 
-/// One signature found in the PDF.
+/// One signature found in a PDF, or a detached signature.
 #[derive(Debug, Clone)]
 pub struct SignatureReport {
-    /// Form field name, e.g. "Firma".
+    /// Form field name, e.g. "Firma" (`None` for a detached signature).
     pub field: Option<String>,
     /// `/SubFilter`, e.g. "ETSI.CAdES.detached".
     pub sub_filter: Option<String>,
-    /// Claimed signing time from `/M`, as written in the PDF.
+    /// Claimed signing time as a PDF date: `/M` as written in the PDF, or
+    /// a detached signature's `signing-time` attribute.
     pub signed_at: Option<String>,
     pub reason: Option<String>,
     pub location: Option<String>,
@@ -87,7 +100,8 @@ pub struct SignatureReport {
     /// Whether the signed bytes and the cryptographic signature check out.
     pub integrity: Result<(), IntegrityError>,
     /// False when the file has later revisions appended after this
-    /// signature (for example, another signature).
+    /// signature (for example, another signature). Always true for a
+    /// detached signature.
     pub covers_whole_file: bool,
     /// Subjects from the signer's issuer up to the top of the path found.
     pub chain: Vec<String>,
@@ -98,15 +112,47 @@ pub struct SignatureReport {
     /// (`None` when neither is available).
     pub valid_at_signing_time: Option<bool>,
     pub timestamp: Option<TimestampReport>,
+    /// Revocation status from the PDF's validation data for the signer's
+    /// certificate and each CA above it (not the root), signer first.
+    pub revocation: Vec<RevocationReport>,
+    /// A certificate on the path was revoked before the signature was
+    /// made (or, without a trusted timestamp, at all).
+    pub revoked: bool,
+    /// What later revisions changed beyond adding signatures and
+    /// validation data; empty when nothing else changed.
+    pub changes_after: Vec<String>,
+}
+
+/// What the stored validation data says about one certificate.
+#[derive(Debug, Clone)]
+pub struct RevocationReport {
+    pub subject: String,
+    /// `None` when the PDF holds nothing about this certificate.
+    pub finding: Option<Finding>,
 }
 
 impl SignatureReport {
-    /// Intact, trusted and in date, with an intact timestamp if it has one.
+    /// Intact, trusted, in date and not revoked, with an intact timestamp
+    /// if it has one, and no changes after it other than signatures.
     pub fn is_valid(&self) -> bool {
         self.integrity.is_ok()
             && self.trusted
             && self.valid_at_signing_time != Some(false)
             && self.timestamp.as_ref().is_none_or(|t| t.integrity.is_ok())
+            && !self.revoked
+            && self.changes_after.is_empty()
+    }
+
+    /// The PDF carries revocation data showing every certificate on the
+    /// path was good, so the signature can be checked long-term.
+    pub fn long_term(&self) -> bool {
+        self.integrity.is_ok()
+            && self.trusted
+            && !self.revocation.is_empty()
+            && self
+                .revocation
+                .iter()
+                .all(|r| r.finding.is_some_and(|f| f.status == Status::Good))
     }
 }
 
@@ -123,41 +169,232 @@ pub fn verify_pdf(
 ) -> Result<Vec<SignatureReport>, VerifyError> {
     let doc = Document::load_mem(pdf).map_err(VerifyError::Parse)?;
     let names = field_names(&doc);
-    let mut anchors: Vec<&[u8]> = anchors.to_vec();
-    anchors.extend(ca::bundled_roots());
+    let dss = read_dss(&doc);
     let mut intermediates: Vec<&[u8]> = intermediates.to_vec();
-    intermediates.extend(ca::BUNDLED);
-    let trust = Trust {
-        anchors: &anchors,
-        intermediates: &intermediates,
-    };
-    let tsa_anchors: Vec<&[u8]> = anchors
-        .iter()
-        .copied()
-        .chain(
-            webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                .iter()
-                .map(|c| c.as_ref()),
-        )
-        .collect();
-    let tsa_trust = Trust {
-        anchors: &tsa_anchors,
-        intermediates: &intermediates,
-    };
+    intermediates.extend(dss.certs.iter().map(Vec::as_slice));
+    let store = TrustStore::new(anchors, &intermediates);
+    let (trust, tsa_trust) = (store.trust(), store.tsa_trust());
 
+    let ctx = Context {
+        pdf,
+        doc: &doc,
+        dss: &dss,
+        trust,
+        tsa_trust,
+    };
+    Ok(signature_dicts(&doc)
+        .into_iter()
+        .map(|(id, d)| check_one(&ctx, d, names.get(&id).cloned()))
+        .collect())
+}
+
+/// Signature dictionaries in the order they were made (by where their
+/// signed range ends).
+fn signature_dicts(doc: &Document) -> Vec<(ObjectId, &Dictionary)> {
     let mut sigs: Vec<(ObjectId, &Dictionary)> = doc
         .objects
         .iter()
         .filter_map(|(id, obj)| Some((*id, obj.as_dict().ok()?)))
         .filter(|(_, d)| d.has(b"ByteRange") && d.has(b"Contents"))
         .collect();
-    // Order by where the signed range ends, i.e. the order they were made.
     sigs.sort_by_key(|(_, d)| byte_range(d).map(|r| r[2] + r[3]).unwrap_or(0));
+    sigs
+}
 
-    Ok(sigs
+/// The certificates behind one signature, for collecting validation data.
+pub(crate) struct SignatureCertificates {
+    pub signer: Vec<u8>,
+    /// Every certificate the signature carries.
+    pub carried: Vec<Vec<u8>>,
+    /// The timestamp authority's certificate and those its token carries.
+    pub timestamp: Option<(Vec<u8>, Vec<Vec<u8>>)>,
+}
+
+/// The certificates of every signature in `pdf` that can be read, without
+/// checking the signatures.
+pub(crate) fn signature_certificates(pdf: &[u8]) -> Vec<SignatureCertificates> {
+    let Ok(doc) = Document::load_mem(pdf) else {
+        return Vec::new();
+    };
+    signature_dicts(&doc)
         .into_iter()
-        .map(|(id, d)| check_one(pdf, d, names.get(&id).cloned(), &trust, &tsa_trust))
-        .collect())
+        .filter_map(|(_, d)| {
+            let sd = parse_signed_data(d.get(b"Contents").ok()?.as_str().ok()?).ok()?;
+            let (signer, carried) = signer_certificate(&sd)?;
+            let timestamp = timestamp_token(sd.signer_infos.0.iter().next()?)
+                .and_then(|t| parse_signed_data(&t).ok())
+                .and_then(|t| signer_certificate(&t));
+            Some(SignatureCertificates {
+                signer,
+                carried,
+                timestamp,
+            })
+        })
+        .collect()
+}
+
+/// The first signer's certificate in `sd` and all the certificates it
+/// carries, DER.
+fn signer_certificate(sd: &SignedData) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    let si = sd.signer_infos.0.iter().next()?;
+    let certs = carried_certificates(sd);
+    let signer = certs
+        .iter()
+        .find(|c| identifies(&si.sid, c))?
+        .to_der()
+        .ok()?;
+    Some((
+        signer,
+        certs.iter().filter_map(|c| c.to_der().ok()).collect(),
+    ))
+}
+
+struct Context<'a> {
+    pdf: &'a [u8],
+    doc: &'a Document,
+    dss: &'a ValidationData,
+    trust: Trust<'a>,
+    tsa_trust: Trust<'a>,
+}
+
+/// Checks a detached CMS/CAdES signature (a `.p7s` file, DER or PEM)
+/// over `content`, the signed file. `content` may be `None` when the
+/// signature carries the file inside it. Trust works as in [`verify_pdf`].
+pub fn verify_detached(
+    signature: &[u8],
+    content: Option<&[u8]>,
+    anchors: &[&[u8]],
+    intermediates: &[&[u8]],
+) -> Result<SignatureReport, VerifyError> {
+    let store = TrustStore::new(anchors, intermediates);
+    let mut report = SignatureReport {
+        field: None,
+        sub_filter: None,
+        signed_at: None,
+        reason: None,
+        location: None,
+        signer: None,
+        integrity: Ok(()),
+        covers_whole_file: true,
+        chain: Vec::new(),
+        trusted: false,
+        valid_at_signing_time: None,
+        timestamp: None,
+        revocation: Vec::new(),
+        revoked: false,
+        changes_after: Vec::new(),
+    };
+    let sd = match parse_signed_data(&unpem(signature)) {
+        Ok(sd) => sd,
+        Err(e) => {
+            report.integrity = Err(e);
+            return Ok(report);
+        }
+    };
+    let encapsulated = match &sd.encap_content_info.econtent {
+        Some(e) => match e.decode_as::<OctetString>() {
+            Ok(o) => Some(o.into_bytes()),
+            Err(e) => {
+                report.integrity = Err(IntegrityError::Cms(e.to_string()));
+                return Ok(report);
+            }
+        },
+        None => None,
+    };
+    let content = encapsulated
+        .as_deref()
+        .or(content)
+        .ok_or(VerifyError::NoContent)?;
+    match check_signed_data(&sd, &[content]) {
+        Ok(checked) => {
+            let claimed = signing_time(&checked.signer_info);
+            report.signed_at = claimed.map(|t| {
+                crate::pdf::pdf_date(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))
+            });
+            fill_trust(
+                &mut report,
+                &checked,
+                claimed.map(|t| t as i64),
+                &store.trust(),
+                &store.tsa_trust(),
+                None,
+            );
+        }
+        Err(e) => report.integrity = Err(e),
+    }
+    Ok(report)
+}
+
+/// PEM (`-----BEGIN PKCS7-----`, as `openssl` writes) to DER; anything
+/// else is returned as is.
+fn unpem(b: &[u8]) -> Vec<u8> {
+    let text = b.trim_ascii_start();
+    if text.starts_with(b"-----BEGIN")
+        && let Ok((_, der)) = der::pem::decode_vec(text)
+    {
+        return der;
+    }
+    b.to_vec()
+}
+
+/// The `signing-time` signed attribute, Unix seconds.
+fn signing_time(si: &SignerInfo) -> Option<u64> {
+    let time = si
+        .signed_attrs
+        .as_ref()?
+        .iter()
+        .find(|a| a.oid.to_string() == ID_SIGNING_TIME)?
+        .values
+        .iter()
+        .next()?
+        .to_der()
+        .ok()?;
+    let time = Time::from_der(&time).ok()?;
+    Some(time.to_unix_duration().as_secs())
+}
+
+/// The trust anchors and CA pools for the signer and for timestamps.
+struct TrustStore<'a> {
+    anchors: Vec<&'a [u8]>,
+    intermediates: Vec<&'a [u8]>,
+    tsa_anchors: Vec<&'a [u8]>,
+}
+
+impl<'a> TrustStore<'a> {
+    fn new(anchors: &[&'a [u8]], intermediates: &[&'a [u8]]) -> Self {
+        let mut anchors: Vec<&[u8]> = anchors.to_vec();
+        anchors.extend(ca::bundled_roots());
+        let mut intermediates: Vec<&[u8]> = intermediates.to_vec();
+        intermediates.extend(ca::BUNDLED);
+        let tsa_anchors = anchors
+            .iter()
+            .copied()
+            .chain(
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .map(|c| c.as_ref()),
+            )
+            .collect();
+        Self {
+            anchors,
+            intermediates,
+            tsa_anchors,
+        }
+    }
+
+    fn trust(&self) -> Trust<'_> {
+        Trust {
+            anchors: &self.anchors,
+            intermediates: &self.intermediates,
+        }
+    }
+
+    fn tsa_trust(&self) -> Trust<'_> {
+        Trust {
+            anchors: &self.tsa_anchors,
+            intermediates: &self.intermediates,
+        }
+    }
 }
 
 struct Trust<'a> {
@@ -184,13 +421,8 @@ impl Trust<'_> {
     }
 }
 
-fn check_one(
-    pdf: &[u8],
-    sig: &Dictionary,
-    field: Option<String>,
-    trust: &Trust,
-    tsa_trust: &Trust,
-) -> SignatureReport {
+fn check_one(ctx: &Context, sig: &Dictionary, field: Option<String>) -> SignatureReport {
+    let pdf = ctx.pdf;
     let string = |key: &[u8]| {
         sig.get(key)
             .ok()
@@ -215,6 +447,9 @@ fn check_one(
         trusted: false,
         valid_at_signing_time: None,
         timestamp: None,
+        revocation: Vec::new(),
+        revoked: false,
+        changes_after: Vec::new(),
     };
 
     let Some(range) = byte_range(sig) else {
@@ -227,6 +462,18 @@ fn check_one(
         return report;
     }
     report.covers_whole_file = pdf[c + d..].iter().all(u8::is_ascii_whitespace);
+    if !report.covers_whole_file {
+        report.changes_after = match Document::load_mem(&pdf[..c + d]) {
+            Ok(signed) => changes::after(&signed, ctx.doc),
+            Err(_) => vec!["the signed revision cannot be read on its own".into()],
+        };
+        if changes::docmdp_permissions(ctx.doc, sig) == Some(1) {
+            report.changes_after.insert(
+                0,
+                "the document was certified with no changes allowed, yet it was changed".into(),
+            );
+        }
+    }
 
     let Ok(contents) = sig.get(b"Contents").and_then(Object::as_str) else {
         report.integrity = Err(IntegrityError::ByteRange);
@@ -242,6 +489,30 @@ fn check_one(
         }
     };
 
+    let claimed = signed_at.as_deref().and_then(parse_pdf_date);
+    fill_trust(
+        &mut report,
+        &checked,
+        claimed,
+        &ctx.trust,
+        &ctx.tsa_trust,
+        Some(ctx.dss),
+    );
+    report
+}
+
+/// Fills in the signer, its chain and trust, and the timestamp, for an
+/// intact signature. `claimed` is the signer's own signing time, used for
+/// the validity dates when there is no trusted timestamp. With `dss`,
+/// revocation is checked against the stored validation data.
+fn fill_trust(
+    report: &mut SignatureReport,
+    checked: &Checked,
+    claimed: Option<i64>,
+    trust: &Trust,
+    tsa_trust: &Trust,
+    dss: Option<&ValidationData>,
+) {
     report.signer = Some(checked.signer.tbs_certificate.subject.to_string());
     let (path, trusted) = trust.path(&checked.signer, &checked.certs);
     report.trusted = trusted;
@@ -250,27 +521,34 @@ fn check_one(
         .map(|c| c.tbs_certificate.subject.to_string())
         .collect();
     report.timestamp = signature_timestamp(&checked.signer_info, tsa_trust);
-    let time = report
+    let proven_time = report
         .timestamp
         .as_ref()
-        .and_then(TimestampReport::trusted_time)
-        .or_else(|| signed_at.as_deref().and_then(parse_pdf_date));
+        .and_then(TimestampReport::trusted_time);
+    let time = proven_time.or(claimed);
     report.valid_at_signing_time = time.map(|t| path.iter().all(|c| valid_at(c, t)));
-    report
+    let Some(dss) = dss else { return };
+    report.revocation = path
+        .windows(2)
+        .map(|pair| RevocationReport {
+            subject: pair[0].tbs_certificate.subject.to_string(),
+            finding: revocation::check(&pair[0], &pair[1], &dss.ocsps, &dss.crls),
+        })
+        .collect();
+    // Without a trusted timestamp the claimed time proves nothing, so any
+    // revocation counts.
+    report.revoked = report.revocation.iter().any(|r| match r.finding {
+        Some(Finding {
+            status: Status::Revoked(at),
+            ..
+        }) => proven_time.is_none_or(|t| at <= t),
+        _ => false,
+    });
 }
 
 /// Checks the `signature-time-stamp` unsigned attribute, if present.
 fn signature_timestamp(si: &SignerInfo, trust: &Trust) -> Option<TimestampReport> {
-    let token = si
-        .unsigned_attrs
-        .as_ref()?
-        .iter()
-        .find(|a| a.oid.to_string() == ID_SIGNATURE_TIME_STAMP_TOKEN)?
-        .values
-        .iter()
-        .next()?
-        .to_der()
-        .ok()?;
+    let token = timestamp_token(si)?;
     let mut report = TimestampReport {
         time: None,
         tsa: None,
@@ -304,6 +582,40 @@ fn signature_timestamp(si: &SignerInfo, trust: &Trust) -> Option<TimestampReport
     Some(report)
 }
 
+/// The DER of the `signature-time-stamp` unsigned attribute's token.
+fn timestamp_token(si: &SignerInfo) -> Option<Vec<u8>> {
+    si.unsigned_attrs
+        .as_ref()?
+        .iter()
+        .find(|a| a.oid.to_string() == ID_SIGNATURE_TIME_STAMP_TOKEN)?
+        .values
+        .iter()
+        .next()?
+        .to_der()
+        .ok()
+}
+
+fn carried_certificates(sd: &SignedData) -> Vec<Certificate> {
+    sd.certificates
+        .iter()
+        .flat_map(|set| set.0.iter())
+        .filter_map(|c| match c {
+            CertificateChoices::Certificate(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn identifies(sid: &SignerIdentifier, c: &Certificate) -> bool {
+    match sid {
+        SignerIdentifier::IssuerAndSerialNumber(ias) => {
+            c.tbs_certificate.issuer == ias.issuer
+                && c.tbs_certificate.serial_number == ias.serial_number
+        }
+        SignerIdentifier::SubjectKeyIdentifier(_) => false,
+    }
+}
+
 fn parse_signed_data(der: &[u8]) -> Result<SignedData, IntegrityError> {
     let cms_err = |e: der::Error| IntegrityError::Cms(e.to_string());
     let der = ber::to_der(der).ok_or(IntegrityError::Cms("malformed encoding".into()))?;
@@ -334,24 +646,10 @@ fn check_signed_data(sd: &SignedData, content: &[&[u8]]) -> Result<Checked, Inte
     let digest_alg = si.digest_alg.oid.to_string();
     let hash = Hash::from_digest_oid(&digest_alg).ok_or(IntegrityError::Algorithm(digest_alg))?;
 
-    let certs: Vec<Certificate> = sd
-        .certificates
-        .iter()
-        .flat_map(|set| set.0.iter())
-        .filter_map(|c| match c {
-            CertificateChoices::Certificate(c) => Some(c.clone()),
-            _ => None,
-        })
-        .collect();
+    let certs = carried_certificates(sd);
     let signer = certs
         .iter()
-        .find(|c| match &si.sid {
-            SignerIdentifier::IssuerAndSerialNumber(ias) => {
-                c.tbs_certificate.issuer == ias.issuer
-                    && c.tbs_certificate.serial_number == ias.serial_number
-            }
-            SignerIdentifier::SubjectKeyIdentifier(_) => false,
-        })
+        .find(|c| identifies(&si.sid, c))
         .ok_or(IntegrityError::SignerCertificate)?
         .clone();
 
