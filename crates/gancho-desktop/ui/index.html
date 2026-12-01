@@ -10,7 +10,7 @@
 <body>
   <header>
     <h1>Gancho</h1>
-    <p>Firmá PDFs con tu cédula de identidad.</p>
+    <p>Firmá PDFs y otros archivos con tu cédula de identidad.</p>
   </header>
 
   <section class="card" id="card">
@@ -33,7 +33,7 @@
 
   <form id="sign" class="panel" autocomplete="off">
     <div class="row">
-      <button type="button" id="pick-input">Elegir PDF…</button>
+      <button type="button" id="pick-input">Elegir archivo…</button>
       <span id="input-name" class="muted">Ningún archivo elegido</span>
     </div>
     <div class="row" id="output-row" hidden>
@@ -42,16 +42,36 @@
       <button type="button" class="link" id="pick-output">Cambiar…</button>
     </div>
 
-    <label>Motivo <input id="reason" placeholder="Conformidad (opcional)"></label>
-    <label>Lugar <input id="location" placeholder="Montevideo (opcional)"></label>
-    <label class="check"><input type="checkbox" id="visible" checked> Mostrar la firma en la última página</label>
+    <p id="detached-note" class="muted" hidden>No es un PDF, así que la firma se guarda en un archivo aparte (.p7s) y el original no cambia. Para verificarla hacen falta los dos archivos.</p>
+    <label class="pdf-only">Motivo <input id="reason" placeholder="Conformidad (opcional)"></label>
+    <label class="pdf-only">Lugar <input id="location" placeholder="Montevideo (opcional)"></label>
+    <label class="check pdf-only"><input type="checkbox" id="visible" checked> Mostrar la firma en el documento</label>
+    <div id="placement" class="placement" hidden>
+      <div class="pager">
+        <button type="button" id="page-prev" aria-label="Página anterior">‹</button>
+        <span id="page-label" class="muted"></span>
+        <button type="button" id="page-next" aria-label="Página siguiente">›</button>
+      </div>
+      <div class="page-view" id="page-view">
+        <div class="sheet" id="sheet">
+          <canvas id="page-canvas"></canvas>
+          <div class="sig-box" id="sig-box" tabindex="0" role="group"
+               aria-label="Recuadro de la firma. Movelo con las flechas; con Mayúsculas cambia el tamaño.">
+            <span>Firmado digitalmente por</span>
+            <strong id="sig-name">tu nombre</strong>
+            <div class="sig-handle" id="sig-handle" aria-hidden="true"></div>
+          </div>
+        </div>
+      </div>
+      <p class="muted hint" id="placement-hint">Arrastrá el recuadro hasta donde va la firma. Tirá de la esquina para cambiar el tamaño.</p>
+    </div>
     <fieldset class="choice">
       <legend>Hora de la firma</legend>
       <label class="check"><input type="radio" name="time" value="local" checked> Hora de esta computadora</label>
       <label class="check"><input type="radio" name="time" value="tsa"> Sello de tiempo de un servidor (certifica la hora, necesita internet)</label>
       <label id="tsa-row" hidden>Servidor de sello de tiempo <input id="tsa" value="http://timestamp.digicert.com"></label>
     </fieldset>
-    <label class="check"><input type="checkbox" id="lt"> Validez a largo plazo (guarda el estado del certificado para verificar la firma después de que venza; necesita internet)</label>
+    <label class="check pdf-only"><input type="checkbox" id="lt"> Validez a largo plazo (guarda el estado del certificado para verificar la firma después de que venza; necesita internet)</label>
 
     <label>PIN <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" required></label>
     <button type="submit" class="primary" id="sign-button" disabled>Firmar</button>
@@ -60,7 +80,7 @@
 
   <section id="verify" class="panel" hidden>
     <div class="row">
-      <button type="button" id="pick-verify">Elegir PDF firmado…</button>
+      <button type="button" id="pick-verify">Elegir PDF o firma .p7s…</button>
       <span id="verify-name" class="muted">No necesita la cédula</span>
     </div>
     <div id="verify-result" role="status"></div>

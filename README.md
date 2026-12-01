@@ -17,10 +17,16 @@ The command sequence follows AGESIC's technical documentation as written up in [
 
 | Crate | Role |
 |---|---|
-| `gancho-core` | `Signer` trait, detached CMS (CAdES) signatures, PAdES-B-B PDF signing and verification, CA path building. Has no card dependency, so it is tested with software keys. |
+| `gancho-core` | `Signer` trait, detached CMS (CAdES) signatures for any file, PAdES-B-B PDF signing and verification, CA path building. Has no card dependency, so it is tested with software keys. |
 | `gancho-card` | Card access. `native`: direct PC/SC (`pcsc` crate), tested against a simulated card. `pkcs11`: through an installed module (`cryptoki`). Both implement `Signer`. |
 | `gancho-cli` | The `gancho` binary. |
 | `gancho-desktop` | Tauri 2 window (plain HTML in `ui/`, logic in Rust): card status, sign with PIN, verify. |
+
+## Download
+
+Installers for the desktop app (macOS `.dmg`, Windows `.msi`/`-setup.exe`, Linux `.deb`/`.rpm`/`.AppImage`) and the `gancho` command-line binaries are attached to each [GitHub Release](https://github.com/thistinct/gancho/releases). On Linux, also install `pcscd` (the `.deb` and `.rpm` pull it in).
+
+To cut a release, set the same version in `crates/gancho-desktop/tauri.conf.json` and `crates/gancho-cli/Cargo.toml`, then push a tag `vX.Y.Z`. The `Release` workflow builds everything and attaches it to a draft release to publish by hand. Signing and notarization are optional; the secrets are listed at the top of `.github/workflows/release.yml`.
 
 ## Try it
 
@@ -43,11 +49,17 @@ Add `--visible` for a signature box with your name and the date (bottom-left of 
 
 **Several signers.** Signing an already signed PDF adds another signature in an incremental update and keeps the earlier ones valid; each signer can choose `--lt` independently. A PDF certified by its author with "no changes allowed" is refused.
 
+Any other kind of file (Word, Excel, images, ZIPs…) gets a detached signature in a separate `.p7s` file next to it, leaving the original untouched (CAdES-B-B, or B-T with `--time tsa`). `--detached` does the same for a PDF.
+
+```sh
+cargo run -p gancho -- sign contrato.docx   # writes contrato.docx.p7s
+```
+
 ```sh
 cargo run -p gancho -- verify samples/ejemplo-firmado.pdf   # no card needed
 ```
 
-`verify` lists every signature, oldest first, and checks each one's integrity, that whatever was added after it is only further signatures and validation data (new page content or a changed annotation fails it), the certificate path up to AC Raíz Nacional, the certificate dates at the signing time, any timestamp, and revocation against the data stored in the PDF (it fetches nothing; a revocation after a certified timestamp does not invalidate the signature). Both commands take `--ca FILE` (DER or PEM, repeatable) for extra CA certificates; a self-signed one passed to `verify` is trusted as a root.
+`verify` lists every signature in a PDF, oldest first, and checks each one's integrity, that whatever was added after it is only further signatures and validation data (new page content or a changed annotation fails it), the certificate path up to AC Raíz Nacional, the certificate dates at the signing time, any timestamp, and revocation against the data stored in the PDF (it fetches nothing; a revocation after a certified timestamp does not invalidate the signature). It also takes a `.p7s` (or the signed file, when its `.p7s` is next to it; `--data FILE` names the signed file otherwise); revocation is not checked for those. Both commands take `--ca FILE` (DER or PEM, repeatable) for extra CA certificates; a self-signed one passed to `verify` is trusted as a root.
 
 ### Desktop app
 
@@ -55,7 +67,7 @@ cargo run -p gancho -- verify samples/ejemplo-firmado.pdf   # no card needed
 cargo run -p gancho-desktop
 ```
 
-It shows the cédula's holder, validity and PIN tries; signs a chosen PDF (reason, location, visible box optional; the time from the computer's clock or a timestamp server; long-term validity optional) next to the original as `-firmado.pdf`; and verifies signed PDFs. macOS and Windows need nothing extra; Linux also needs `libwebkit2gtk-4.1-dev`. `cargo install tauri-cli` then `cargo tauri build` in `crates/gancho-desktop` makes an installable `.app`/`.dmg`.
+It shows the cédula's holder, validity and PIN tries; signs a chosen PDF (reason, location, visible box optional; the time from the computer's clock or a timestamp server; long-term validity optional) next to the original as `-firmado.pdf`, with a page preview where you pick the page and drag or resize the visible box (drawn with pdf.js, vendored in `ui/vendor/pdfjs`, Apache-2.0); signs any other file into a `.p7s` next to it; and verifies signed PDFs and `.p7s` signatures. macOS and Windows need nothing extra; Linux also needs `libwebkit2gtk-4.1-dev`. `cargo install tauri-cli` then `cargo tauri build` in `crates/gancho-desktop` makes an installable `.app`/`.dmg`.
 
 On Linux, also install `pcscd` and the headers (`libpcsclite-dev` on Debian/Ubuntu).
 
@@ -69,4 +81,5 @@ To use a PKCS#11 driver instead, add `--backend pkcs11` (optionally with `--modu
 4. **Timestamps** (done): `sign --time tsa` (PAdES-B-T). **Long-term validation** (done): `sign --lt`, `ltv` (DSS with certificates, OCSP and CRLs; PAdES-B-LT). Archive timestamps (B-LTA) are not done.
 5. **Visible signature** (done): `sign --visible`.
 6. **Desktop app** (done, Tauri 2): pick file, show certificate, enter PIN, sign, verify.
-7. Packaging per OS, plus CAdES `.p7s` for arbitrary files.
+7. **Packaging** (done): release builds per OS from CI.
+8. **Any file type** (done): detached CAdES `.p7s` signatures, signed and verified by the CLI and the app; interoperable with `openssl cms`.

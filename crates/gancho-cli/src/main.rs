@@ -9,11 +9,14 @@ use gancho_card::pkcs11::Module;
 use gancho_core::Signer;
 use gancho_core::appearance::Appearance;
 use gancho_core::ca;
+use gancho_core::cades::{DetachedOptions, looks_like_pdf, sign_detached};
 use gancho_core::ltv::add_validation_data;
 use gancho_core::pdf::{SignOptions, sign_pdf_lt, sign_pdf_timestamped};
 use gancho_core::revocation::{HttpFetch, Source, Status};
 use gancho_core::tsp::{DEFAULT_TSA_URL, HttpTsa, TimestampAuthority};
-use gancho_core::verify::{SignatureReport, format_utc, parse_pdf_date, verify_pdf};
+use gancho_core::verify::{
+    SignatureReport, format_utc, parse_pdf_date, verify_detached, verify_pdf,
+};
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
@@ -56,9 +59,11 @@ enum Command {
     Certs,
     /// Ask for the PIN, sign a test message on the card and verify it.
     SelfTest,
-    /// Sign a PDF with the card (PAdES-B-B, as Adobe Reader expects).
+    /// Sign a file with the card. A PDF gets the signature inside it
+    /// (PAdES-B-B, as Adobe Reader expects); any other file gets a separate
+    /// `.p7s` signature next to it (CAdES-B-B).
     Sign(SignArgs),
-    /// Check the signatures in a PDF (no card needed).
+    /// Check the signatures in a PDF, or a `.p7s` signature (no card needed).
     Verify(VerifyArgs),
     /// Add long-term validation data to a PDF that is already signed, for
     /// every signature in it (no card needed; uses the internet).
@@ -88,8 +93,12 @@ enum TimeSource {
 
 #[derive(clap::Args)]
 struct VerifyArgs {
-    /// Signed PDF to check.
+    /// Signed PDF, `.p7s` signature, or a file with its `.p7s` next to it.
     input: PathBuf,
+    /// The signed file, when checking a `.p7s` (default: the `.p7s` path
+    /// without the extension, e.g. `contrato.docx` for `contrato.docx.p7s`).
+    #[arg(long, value_name = "FILE")]
+    data: Option<PathBuf>,
     /// Extra CA certificate (DER or PEM) to accept; a self-signed one is
     /// trusted as a root. Can be repeated.
     #[arg(long = "ca", value_name = "FILE")]
@@ -98,12 +107,16 @@ struct VerifyArgs {
 
 #[derive(clap::Args)]
 struct SignArgs {
-    /// PDF to sign.
+    /// File to sign: a PDF, or any other file for a `.p7s` signature.
     input: PathBuf,
-    /// Where to write the signed PDF (default: `<name>-firmado.pdf` next
-    /// to the input).
+    /// Where to write the signed PDF or the `.p7s` (default:
+    /// `<name>-firmado.pdf`, or `<file>.p7s`, next to the input).
     #[arg(short, long)]
     output: Option<PathBuf>,
+    /// Write a separate `.p7s` signature even for a PDF, leaving the PDF
+    /// untouched.
+    #[arg(long)]
+    detached: bool,
     /// Reason shown by PDF readers, e.g. "Conformidad".
     #[arg(long)]
     reason: Option<String>,
@@ -167,6 +180,28 @@ fn parse_rect(s: &str) -> std::result::Result<[f32; 4], String> {
     }
 }
 
+impl SignArgs {
+    /// Whether this makes a `.p7s` rather than a signed PDF. Checked
+    /// before the PIN is asked for, as are the PDF-only options.
+    fn detached(&self, input: &[u8]) -> Result<bool> {
+        let detached = self.detached || !looks_like_pdf(input);
+        if detached {
+            let pdf_only = [
+                ("--reason", self.reason.is_some()),
+                ("--location", self.location.is_some()),
+                ("--visible", self.visible),
+                ("--page", self.page.is_some()),
+                ("--rect", self.rect.is_some()),
+                ("--lt", self.lt),
+            ];
+            if let Some((flag, _)) = pdf_only.iter().find(|(_, set)| *set) {
+                bail!("{flag} only applies when signing inside a PDF, not to a .p7s signature");
+            }
+        }
+        Ok(detached)
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
@@ -212,9 +247,10 @@ fn run_native(command: Command, reader: Option<&str>) -> Result<()> {
         }
         Command::SelfTest => self_test(&mut native_signer(reader)?)?,
         Command::Sign(args) => {
-            // Read the PDF and check the options before asking for the PIN
+            // Read the file and check the options before asking for the PIN
             // so a typo doesn't cost a PIN entry.
-            let input = read_pdf(&args.input)?;
+            let input = read_file(&args.input)?;
+            args.detached(&input)?;
             args.tsa_url()?;
             sign_file(&mut native_signer(reader)?, &args, &input)?;
         }
@@ -256,7 +292,8 @@ fn run_pkcs11(command: Command, module_path: Option<PathBuf>) -> Result<()> {
             self_test(&mut signer)?;
         }
         Command::Sign(args) => {
-            let input = read_pdf(&args.input)?;
+            let input = read_file(&args.input)?;
+            args.detached(&input)?;
             args.tsa_url()?;
             let slot = module.first_token()?;
             let pin = rpassword::prompt_password("PIN: ")?;
@@ -282,13 +319,15 @@ fn native_signer(reader: Option<&str>) -> Result<NativeSigner<native::PcscTransp
     Ok(NativeSigner::new(card, &pin)?)
 }
 
-fn read_pdf(path: &Path) -> Result<Vec<u8>> {
+fn read_file(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
 fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<()> {
+    let detached = args.detached(input)?;
     let output = match &args.output {
         Some(p) => p.clone(),
+        None if detached => p7s_path(&args.input),
         None => default_output(&args.input),
     };
     let extra = read_certificates(&args.cas)?;
@@ -297,8 +336,23 @@ fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<(
     let chain = ca::issuer_chain(signer.certificate_der(), &pool);
     if chain.is_empty() {
         eprintln!(
-            "note: the issuing CA certificate is not available, so PDF readers may show the signer as unverified"
+            "note: the issuing CA certificate is not available, so the signer may show as unverified"
         );
+    }
+    let tsa_url = args.tsa_url()?;
+    let mut tsa = tsa_url.clone().map(HttpTsa);
+    let tsa = tsa.as_mut().map(|t| t as &mut dyn TimestampAuthority);
+    if detached {
+        let options = DetachedOptions {
+            chain,
+            ..Default::default()
+        };
+        let p7s = sign_detached(input, signer, &options, tsa)
+            .with_context(|| format!("signing {}", args.input.display()))?;
+        std::fs::write(&output, p7s).with_context(|| format!("writing {}", output.display()))?;
+        println!("signature: {}", output.display());
+        print_time_source(tsa_url.as_deref());
+        return Ok(());
     }
     let options = SignOptions {
         reason: args.reason.clone(),
@@ -312,9 +366,6 @@ fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<(
         ),
         ..Default::default()
     };
-    let tsa_url = args.tsa_url()?;
-    let mut tsa = tsa_url.clone().map(HttpTsa);
-    let tsa = tsa.as_mut().map(|t| t as &mut dyn TimestampAuthority);
     let context = || format!("signing {}", args.input.display());
     let signed = if args.lt {
         let (signed, warnings) =
@@ -328,10 +379,7 @@ fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<(
     };
     std::fs::write(&output, signed).with_context(|| format!("writing {}", output.display()))?;
     println!("signed: {}", output.display());
-    match &tsa_url {
-        Some(url) => println!("time:   certified by the timestamp server {url}"),
-        None => println!("time:   this computer's clock (not certified by a timestamp server)"),
-    }
+    print_time_source(tsa_url.as_deref());
     if args.lt {
         println!("long-term validation data: included");
         if tsa_url.is_none() {
@@ -343,8 +391,15 @@ fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<(
     Ok(())
 }
 
+fn print_time_source(tsa_url: Option<&str>) {
+    match tsa_url {
+        Some(url) => println!("time:   certified by the timestamp server {url}"),
+        None => println!("time:   this computer's clock (not certified by a timestamp server)"),
+    }
+}
+
 fn ltv(args: &LtvArgs) -> Result<()> {
-    let pdf = read_pdf(&args.input)?;
+    let pdf = read_file(&args.input)?;
     let output = match &args.output {
         Some(p) => p.clone(),
         None => {
@@ -367,7 +422,7 @@ fn ltv(args: &LtvArgs) -> Result<()> {
 }
 
 fn verify(args: &VerifyArgs) -> Result<()> {
-    let pdf = read_pdf(&args.input)?;
+    let input = read_file(&args.input)?;
     let extra = read_certificates(&args.cas)?;
     let anchors: Vec<&[u8]> = extra
         .iter()
@@ -376,7 +431,14 @@ fn verify(args: &VerifyArgs) -> Result<()> {
         .collect();
     let mut cas: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
     cas.retain(|c| !anchors.contains(c));
-    let reports = verify_pdf(&pdf, &anchors, &cas)?;
+    if args.data.is_some() || !looks_like_pdf(&input) {
+        return verify_p7s(args, input, &anchors, &cas);
+    }
+    let reports = verify_pdf(&input, &anchors, &cas)?;
+    // A PDF without signatures inside may have a `.p7s` next to it.
+    if reports.is_empty() && p7s_path(&args.input).is_file() {
+        return verify_p7s(args, input, &anchors, &cas);
+    }
     if reports.is_empty() {
         bail!("{} has no signatures", args.input.display());
     }
@@ -384,7 +446,12 @@ fn verify(args: &VerifyArgs) -> Result<()> {
         println!("{} signatures, oldest first\n", reports.len());
     }
     for (i, r) in reports.iter().enumerate() {
-        print_report(i + 1, r);
+        let title = format!(
+            "signature {}: {}",
+            i + 1,
+            r.field.as_deref().unwrap_or("(unnamed field)")
+        );
+        print_report(&title, r, true);
     }
     let bad = reports.iter().filter(|r| !r.is_valid()).count();
     if bad > 0 {
@@ -400,12 +467,56 @@ fn verify(args: &VerifyArgs) -> Result<()> {
     Ok(())
 }
 
-fn print_report(n: usize, r: &SignatureReport) {
+/// Checks a detached signature. `input` is either the `.p7s` or the signed
+/// file with its `.p7s` next to it.
+fn verify_p7s(args: &VerifyArgs, input: Vec<u8>, anchors: &[&[u8]], cas: &[&[u8]]) -> Result<()> {
+    let sidecar = p7s_path(&args.input);
+    let is_signature = args.input.extension().is_some_and(|e| {
+        ["p7s", "p7m", "p7b", "sig"].contains(&e.to_string_lossy().to_lowercase().as_str())
+    });
+    let (sig_path, signature, data_path) = if args.data.is_none() && sidecar.is_file() {
+        (
+            sidecar.clone(),
+            read_file(&sidecar)?,
+            Some(args.input.clone()),
+        )
+    } else if args.data.is_none() && !is_signature {
+        bail!(
+            "{} is not a PDF and there is no {} next to it; pass the signature file",
+            args.input.display(),
+            sidecar.display()
+        );
+    } else {
+        let data = args.data.clone().or_else(|| {
+            let stripped = args.input.with_extension("");
+            (stripped != args.input && stripped.is_file()).then_some(stripped)
+        });
+        (args.input.clone(), input, data)
+    };
+    let data = data_path.as_deref().map(read_file).transpose()?;
+    let report = verify_detached(&signature, data.as_deref(), anchors, cas).map_err(|e| {
+        anyhow::anyhow!(
+            "{e} (checking {}; pass the signed file with --data)",
+            sig_path.display()
+        )
+    })?;
+    let title = match &data_path {
+        Some(d) => format!("signature {} over {}", sig_path.display(), d.display()),
+        None => format!("signature {} (file included)", sig_path.display()),
+    };
+    print_report(&title, &report, false);
+    if !report.is_valid() {
+        bail!("the signature did not fully validate");
+    }
+    println!("the signature is valid");
+    Ok(())
+}
+
+/// Prints one signature's findings. `in_pdf` adds what only applies to
+/// signatures inside a PDF.
+fn print_report(title: &str, r: &SignatureReport, in_pdf: bool) {
     let mark = |ok: bool| if ok { "ok" } else { "FAIL" };
-    println!(
-        "signature {n}: {}",
-        r.field.as_deref().unwrap_or("(unnamed field)")
-    );
+    println!("{title}");
     if let Some(s) = &r.signer {
         println!("  signer:    {s}");
     }
@@ -423,7 +534,7 @@ fn print_report(n: usize, r: &SignatureReport) {
         Ok(()) => println!("  integrity: ok"),
         Err(e) => println!("  integrity: FAIL, {e}"),
     }
-    if r.integrity.is_ok() {
+    if r.integrity.is_ok() && in_pdf {
         println!(
             "  coverage:  {}",
             match (r.covers_whole_file, r.changes_after.is_empty()) {
@@ -436,6 +547,8 @@ fn print_report(n: usize, r: &SignatureReport) {
                 ),
             }
         );
+    }
+    if r.integrity.is_ok() {
         for c in &r.chain {
             println!("  issued by: {c}");
         }
@@ -519,6 +632,13 @@ fn read_certificates(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
             Ok(cert.to_der()?)
         })
         .collect()
+}
+
+/// `contrato.docx` → `contrato.docx.p7s`, in the same folder.
+fn p7s_path(input: &Path) -> PathBuf {
+    let mut name = input.as_os_str().to_owned();
+    name.push(".p7s");
+    PathBuf::from(name)
 }
 
 /// `contrato.pdf` → `contrato-firmado.pdf`, in the same folder.
