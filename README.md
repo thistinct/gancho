@@ -22,6 +22,12 @@ The command sequence follows AGESIC's technical documentation as written up in [
 | `gancho-cli` | The `gancho` binary. |
 | `gancho-desktop` | Tauri 2 window (plain HTML in `ui/`, logic in Rust): card status, sign with PIN, verify. |
 
+## Download
+
+Installers for the desktop app (macOS `.dmg`, Windows `.msi`/`-setup.exe`, Linux `.deb`/`.rpm`/`.AppImage`) and the `gancho` command-line binaries are attached to each [GitHub Release](https://github.com/thistinct/gancho/releases). On Linux, also install `pcscd` (the `.deb` and `.rpm` pull it in).
+
+To cut a release, set the same version in `crates/gancho-desktop/tauri.conf.json` and `crates/gancho-cli/Cargo.toml`, then push a tag `vX.Y.Z`. The `Release` workflow builds everything and attaches it to a draft release to publish by hand. Signing and notarization are optional; the secrets are listed at the top of `.github/workflows/release.yml`.
+
 ## Try it
 
 Install Rust (<https://rustup.rs>), plug in the reader, insert the cédula, then:
@@ -55,7 +61,7 @@ cargo run -p gancho -- verify samples/ejemplo-firmado.pdf   # no card needed
 cargo run -p gancho-desktop
 ```
 
-It shows the cédula's holder, validity and PIN tries; signs a chosen PDF (reason, location, visible box and timestamp optional) next to the original as `-firmado.pdf`, or any other file into a `.p7s` next to it; and verifies signed PDFs and `.p7s` signatures. macOS and Windows need nothing extra; Linux also needs `libwebkit2gtk-4.1-dev`. `cargo install tauri-cli` then `cargo tauri build` in `crates/gancho-desktop` makes an installable `.app`/`.dmg`.
+It shows the cédula's holder, validity and PIN tries; signs a chosen PDF (reason, location, visible box and timestamp optional) next to the original as `-firmado.pdf`, with a page preview where you pick the page and drag or resize the visible box (drawn with pdf.js, vendored in `ui/vendor/pdfjs`, Apache-2.0); signs any other file into a `.p7s` next to it; and verifies signed PDFs and `.p7s` signatures. macOS and Windows need nothing extra; Linux also needs `libwebkit2gtk-4.1-dev`. `cargo install tauri-cli` then `cargo tauri build` in `crates/gancho-desktop` makes an installable `.app`/`.dmg`.
 
 On Linux, also install `pcscd` and the headers (`libpcsclite-dev` on Debian/Ubuntu).
 
@@ -69,5 +75,5 @@ To use a PKCS#11 driver instead, add `--backend pkcs11` (optionally with `--modu
 4. **Timestamps** (done): `sign --tsa URL` (PAdES-B-T). **Long-term validation** next: a DSS dictionary with the chain and CRLs (PAdES-B-LT).
 5. **Visible signature** (done): `sign --visible`.
 6. **Desktop app** (done, Tauri 2): pick file, show certificate, enter PIN, sign, verify.
-7. **Any file type** (done): detached CAdES `.p7s` signatures, signed and verified by the CLI and the app; interoperable with `openssl cms`.
-7. Packaging per OS, plus CAdES `.p7s` for arbitrary files.
+7. **Packaging** (done): release builds per OS from CI.
+8. **Any file type** (done): detached CAdES `.p7s` signatures, signed and verified by the CLI and the app; interoperable with `openssl cms`.
