@@ -1,6 +1,7 @@
-//! Gancho desktop: pick a file, enter the PIN, sign it with the cédula
-//! (inside the PDF for PDFs, a separate `.p7s` for anything else); or check
-//! the signatures in a PDF or a `.p7s`. The window is plain HTML in `ui/`;
+//! Gancho desktop: pick (or drop, or "Open with Gancho") one or more files,
+//! enter the PIN once, sign them with the cédula (inside the PDF for PDFs, a
+//! separate `.p7s` for anything else); or check the signatures in a PDF or
+//! a `.p7s`. The window is plain HTML in `ui/`;
 //! everything that touches the card or the file runs here.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -13,6 +14,7 @@ use gancho_core::Signer;
 use gancho_core::appearance::Appearance;
 use gancho_core::ca::{self, CertificateSummary};
 use gancho_core::cades::{DetachedOptions, looks_like_pdf, sign_detached};
+use gancho_core::cms::CmsError;
 use gancho_core::ltv::LtvError;
 use gancho_core::pdf::{PdfError, SignOptions, sign_pdf_lt, sign_pdf_timestamped};
 use gancho_core::revocation::{HttpFetch, Status};
@@ -21,12 +23,14 @@ use gancho_core::verify::{
     SignatureReport, VerifyError, format_utc, parse_pdf_date, verify_detached, verify_pdf,
 };
 use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, Manager};
 
 type Result<T> = std::result::Result<T, UiError>;
 
 /// An error as the window shows it: a short message in plain Spanish that
 /// says what to do next, and the technical details behind a toggle.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct UiError {
     message: String,
     details: Option<String>,
@@ -129,14 +133,14 @@ struct Card {
 
 #[derive(Deserialize)]
 struct SignRequest {
-    input: PathBuf,
-    output: PathBuf,
+    files: Vec<SignFile>,
     pin: String,
     reason: Option<String>,
     location: Option<String>,
     visible: bool,
     /// Where the user placed the box: 1-based page and `[x1, y1, x2, y2]`
-    /// in PDF points. Without them the box goes in the default spot.
+    /// in PDF points, the same for every PDF of a batch. Without a page the
+    /// box goes on the last page; without a rect, in the default spot.
     page: Option<u32>,
     rect: Option<[f32; 4]>,
     /// Timestamp server URL when the time should be certified by it;
@@ -147,12 +151,22 @@ struct SignRequest {
     lt: bool,
 }
 
+#[derive(Deserialize)]
+struct SignFile {
+    input: PathBuf,
+    output: PathBuf,
+}
+
+/// How one file of a batch went: `saved` when it was signed, `error` when
+/// not.
 #[derive(Serialize)]
 struct Signed {
-    output: PathBuf,
+    input: PathBuf,
+    saved: Option<PathBuf>,
     /// Problems with optional extras (for example the validation data of
     /// an earlier signer), in plain Spanish.
     notes: Vec<String>,
+    error: Option<UiError>,
 }
 
 #[derive(Serialize)]
@@ -231,21 +245,21 @@ struct Output {
 }
 
 /// `contrato.pdf` → `contrato-firmado.pdf`, or for any other file
-/// `contrato.docx` → `contrato.docx.p7s`, in the same folder.
+/// `contrato.docx` → `contrato.docx.p7s`, in `folder` or else next to it.
 #[tauri::command]
-fn default_output(input: PathBuf) -> Output {
-    if is_pdf_file(&input) {
+fn default_output(input: PathBuf, folder: Option<PathBuf>) -> Output {
+    let pdf = is_pdf_file(&input);
+    let path = if pdf {
         let stem = input.file_stem().unwrap_or_default().to_string_lossy();
-        Output {
-            path: input.with_file_name(format!("{stem}-firmado.pdf")),
-            pdf: true,
-        }
+        input.with_file_name(format!("{stem}-firmado.pdf"))
     } else {
-        Output {
-            path: p7s_path(&input),
-            pdf: false,
-        }
-    }
+        p7s_path(&input)
+    };
+    let path = match (folder, path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path,
+    };
+    Output { path, pdf }
 }
 
 fn is_pdf_file(path: &Path) -> bool {
@@ -262,39 +276,25 @@ fn p7s_path(input: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Signs every file with one PIN entry. `progress` gets the index of each
+/// file as its signing starts. A file that can't be signed doesn't stop the
+/// others, but a card, PIN, timestamp server or revocation check problem
+/// does, since it would fail them all.
 #[tauri::command]
-async fn sign(request: SignRequest) -> Result<Signed> {
+async fn sign(request: SignRequest, progress: Channel<usize>) -> Result<Vec<Signed>> {
     blocking(move || {
         // Checked before the PIN is used.
-        if same_file(&request.input, &request.output) {
-            return Err("elegí otro nombre: el original no se sobrescribe".into());
-        }
-        let input = std::fs::read(&request.input)
-            .map_err(|e| UiError::with_details("No se pudo abrir el archivo.", e))?;
+        let inputs = read_inputs(&request.files)?;
         let _guard = CARD.lock().unwrap_or_else(|e| e.into_inner());
         let card = native::connect(None)?;
         let mut signer = NativeSigner::new(card, &request.pin)?;
         drop(request.pin);
+
         let chain = ca::issuer_chain(signer.certificate_der(), ca::BUNDLED);
-        let mut tsa = non_empty(request.tsa).map(HttpTsa);
-        let tsa = tsa.as_mut().map(|t| t as &mut dyn TimestampAuthority);
-
-        if !looks_like_pdf(&input) {
-            let options = DetachedOptions {
-                chain,
-                ..Default::default()
-            };
-            let p7s = sign_detached(&input, &mut signer, &options, tsa)
-                .map_err(|e| UiError::with_details("No se pudo firmar el archivo.", e))?;
-            drop(signer);
-            std::fs::write(&request.output, p7s)
-                .map_err(|e| UiError::with_details("No se pudo guardar la firma.", e))?;
-            return Ok(Signed {
-                output: request.output,
-                notes: Vec::new(),
-            });
-        }
-
+        let detached_options = DetachedOptions {
+            chain: chain.clone(),
+            ..Default::default()
+        };
         let options = SignOptions {
             reason: non_empty(request.reason),
             location: non_empty(request.location),
@@ -305,33 +305,117 @@ async fn sign(request: SignRequest) -> Result<Signed> {
             }),
             ..Default::default()
         };
-        let (signed, warnings) = if request.lt {
-            sign_pdf_lt(&input, &mut signer, &options, tsa, &mut HttpFetch)
-        } else {
-            sign_pdf_timestamped(&input, &mut signer, &options, tsa).map(|s| (s, Vec::new()))
+        let mut tsa = non_empty(request.tsa).map(HttpTsa);
+        let mut results = Vec::with_capacity(inputs.len());
+        let mut stopped = false;
+        for (i, (file, input)) in request.files.into_iter().zip(inputs).enumerate() {
+            let mut done = Signed {
+                input: file.input,
+                saved: None,
+                notes: Vec::new(),
+                error: None,
+            };
+            if stopped {
+                done.error = Some("No se firmó por el error anterior.".into());
+                results.push(done);
+                continue;
+            }
+            let _ = progress.send(i);
+            let tsa = tsa.as_mut().map(|t| t as &mut dyn TimestampAuthority);
+            let signed = if looks_like_pdf(&input) {
+                if request.lt {
+                    sign_pdf_lt(&input, &mut signer, &options, tsa, &mut HttpFetch)
+                } else {
+                    sign_pdf_timestamped(&input, &mut signer, &options, tsa)
+                        .map(|s| (s, Vec::new()))
+                }
+            } else {
+                sign_detached(&input, &mut signer, &detached_options, tsa)
+                    .map(|s| (s, Vec::new()))
+                    .map_err(PdfError::from)
+            };
+            match signed {
+                Ok((bytes, warnings)) => match std::fs::write(&file.output, bytes) {
+                    Ok(()) => {
+                        for w in &warnings {
+                            eprintln!("gancho: {w}");
+                        }
+                        if !warnings.is_empty() {
+                            done.notes.push(
+                                "No se pudo guardar el estado de todos los certificados (por \
+                                ejemplo, el de una firma anterior o el del sello de tiempo). El \
+                                de tu firma sí quedó guardado."
+                                    .to_owned(),
+                            );
+                        }
+                        done.saved = Some(file.output);
+                    }
+                    Err(e) => {
+                        done.error = Some(UiError::with_details(
+                            "No se pudo guardar el archivo firmado.",
+                            e,
+                        ));
+                    }
+                },
+                Err(e) => {
+                    stopped = fails_every_file(&e);
+                    done.error = Some(sign_error(e));
+                }
+            }
+            results.push(done);
         }
-        .map_err(sign_error)?;
-        drop(signer);
-        std::fs::write(&request.output, signed)
-            .map_err(|e| UiError::with_details("No se pudo guardar el PDF firmado.", e))?;
-        for w in &warnings {
-            eprintln!("gancho: {w}");
-        }
-        let notes = if warnings.is_empty() {
-            Vec::new()
-        } else {
-            vec![
-                "No se pudo guardar el estado de todos los certificados (por ejemplo, el de \
-                una firma anterior o el del sello de tiempo). El de tu firma sí quedó guardado."
-                    .to_owned(),
-            ]
-        };
-        Ok(Signed {
-            output: request.output,
-            notes,
-        })
+        Ok(results)
     })
     .await
+}
+
+/// Reads every file of a batch, refusing outputs that would overwrite an
+/// original or each other.
+fn read_inputs(files: &[SignFile]) -> Result<Vec<Vec<u8>>> {
+    if files.is_empty() {
+        return Err("Elegí al menos un archivo.".into());
+    }
+    for (i, f) in files.iter().enumerate() {
+        if files.iter().any(|other| same_file(&other.input, &f.output)) {
+            return Err(format!(
+                "Elegí otro nombre para {}: el original no se sobrescribe.",
+                file_name(&f.output)
+            )
+            .into());
+        }
+        if files[..i]
+            .iter()
+            .any(|other| same_file(&other.output, &f.output))
+        {
+            return Err(format!(
+                "Dos archivos se guardarían como {}. Elegí otra carpeta o quitá uno.",
+                file_name(&f.output)
+            )
+            .into());
+        }
+    }
+    files
+        .iter()
+        .map(|f| {
+            std::fs::read(&f.input).map_err(|e| {
+                UiError::with_details(&format!("No se pudo abrir {}.", file_name(&f.input)), e)
+            })
+        })
+        .collect()
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or(p.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn fails_every_file(e: &PdfError) -> bool {
+    matches!(
+        e,
+        PdfError::Cms(CmsError::Sign(_) | CmsError::Timestamp(_)) | PdfError::Ltv(_)
+    )
 }
 
 fn sign_error(e: PdfError) -> UiError {
@@ -343,14 +427,18 @@ fn sign_error(e: PdfError) -> UiError {
         PdfError::Ltv(_) => "No se pudo consultar si tu certificado está vigente. Revisá la \
             conexión a internet y probá de nuevo, o firmá sin validez a largo plazo."
             .to_owned(),
-        PdfError::Cms(gancho_core::cms::CmsError::Timestamp(_)) => "No se pudo obtener el \
+        PdfError::Cms(CmsError::Timestamp(_)) => "No se pudo obtener el \
             sello de tiempo. Revisá la conexión a internet y probá de nuevo, o usá la hora de \
             esta computadora."
             .to_owned(),
         PdfError::Certified => "El autor certificó este PDF sin permitir cambios, así que no se \
             puede firmar de nuevo."
             .to_owned(),
-        _ => "No se pudo firmar el PDF.".to_owned(),
+        PdfError::Cms(CmsError::Sign(_)) => "La cédula no pudo firmar. Sacala del lector, \
+            volvé a ponerla y probá de nuevo."
+            .to_owned(),
+        PdfError::Encrypted => "El PDF está protegido con contraseña.".to_owned(),
+        _ => "No se pudo firmar el archivo.".to_owned(),
     };
     UiError::with_details(&message, e)
 }
@@ -544,6 +632,43 @@ fn check_view(r: &SignatureReport) -> Check {
     }
 }
 
+/// Files handed to Gancho by the system ("Open with", double click, or a
+/// second launch) that the window hasn't picked up yet.
+static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Queues the files among `paths` and tells the window to pick them up.
+/// The window also asks once at startup, so files that arrive before it is
+/// ready are not lost.
+fn open_files(app: &AppHandle, paths: impl IntoIterator<Item = PathBuf>) {
+    let files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+    if files.is_empty() {
+        return;
+    }
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(files);
+    let _ = app.emit("opened-files", ());
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// File arguments from a launch, resolved against the launch's folder.
+fn file_args(args: impl IntoIterator<Item = String>, cwd: &Path) -> Vec<PathBuf> {
+    args.into_iter()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .map(|a| cwd.join(a))
+        .collect()
+}
+
+#[tauri::command]
+fn take_opened_files() -> Vec<PathBuf> {
+    std::mem::take(&mut *OPENED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Card and file work blocks; keep it off the UI thread.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tauri::async_runtime::spawn_blocking(f)
@@ -553,16 +678,36 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 
 fn main() {
     tauri::Builder::default()
+        // Must come first: a second launch (Windows and Linux open each
+        // file with a new process) hands its files to the running window
+        // and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            open_files(app, file_args(args, Path::new(&cwd)));
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            open_files(app.handle(), file_args(std::env::args(), &cwd));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             card,
             default_output,
             read_pdf,
             sign,
+            take_opened_files,
             verify
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the Gancho window");
+        .build(tauri::generate_context!())
+        .expect("error while starting the Gancho window")
+        .run(|_app, _event| {
+            // macOS hands files over as an event rather than as arguments.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                let paths = urls.iter().filter_map(|u| u.to_file_path().ok());
+                open_files(_app, paths);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -662,6 +807,41 @@ mod tests {
         assert!(!usable_rect(&[256.0, 36.0, 36.0, 106.0]));
         assert!(!usable_rect(&[36.0, 36.0, 40.0, 106.0]));
         assert!(!usable_rect(&[f32::NAN, 36.0, 256.0, 106.0]));
+    }
+
+    #[test]
+    fn file_arguments_skip_the_program_and_flags() {
+        let args = ["gancho-desktop", "-psn_0_12345", "a.pdf", "/tmp/b.pdf"].map(String::from);
+        assert_eq!(
+            file_args(args, Path::new("/home/ana")),
+            [
+                PathBuf::from("/home/ana/a.pdf"),
+                PathBuf::from("/tmp/b.pdf")
+            ]
+        );
+    }
+
+    #[test]
+    fn batch_outputs_must_not_collide() {
+        let dir = std::env::temp_dir().join(format!("gancho-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.pdf"), dir.join("b.pdf"));
+        std::fs::write(&a, b"%PDF").unwrap();
+        std::fs::write(&b, b"%PDF").unwrap();
+        let file = |input: &Path, output: &Path| SignFile {
+            input: input.into(),
+            output: output.into(),
+        };
+        let out = dir.join("out.pdf");
+        assert!(read_inputs(&[file(&a, &out), file(&b, &out)]).is_err());
+        assert!(read_inputs(&[file(&a, &b), file(&b, &out)]).is_err());
+        assert_eq!(
+            read_inputs(&[file(&a, &out), file(&b, &dir.join("b-firmado.pdf"))])
+                .unwrap()
+                .len(),
+            2
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

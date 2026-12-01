@@ -33,16 +33,18 @@
 
   <form id="sign" class="panel" autocomplete="off">
     <div class="row">
-      <button type="button" id="pick-input">Elegir archivo…</button>
-      <span id="input-name" class="muted">Ningún archivo elegido</span>
+      <button type="button" id="pick-input">Elegir archivos…</button>
+      <span id="input-hint" class="muted">o arrastralos a esta ventana</span>
     </div>
+    <ul id="file-list" class="files" hidden></ul>
     <div class="row" id="output-row" hidden>
-      <span class="muted">Se guarda como</span>
+      <span class="muted" id="output-label">Se guarda como</span>
       <span id="output-name"></span>
       <button type="button" class="link" id="pick-output">Cambiar…</button>
+      <button type="button" class="link" id="reset-output" hidden>Junto a los originales</button>
     </div>
 
-    <p id="detached-note" class="muted" hidden>No es un PDF, así que la firma se guarda en un archivo aparte (.p7s) y el original no cambia. Para verificarla hacen falta los dos archivos.</p>
+    <p id="detached-note" class="muted" hidden>Lo que no es PDF se firma en un archivo aparte (.p7s) y el original no cambia. Para verificar esa firma hacen falta los dos archivos.</p>
     <label class="pdf-only">Motivo <input id="reason" placeholder="Conformidad (opcional)"></label>
     <label class="pdf-only">Lugar <input id="location" placeholder="Montevideo (opcional)"></label>
     <label class="check pdf-only"><input type="checkbox" id="visible" checked> Mostrar la firma en el documento</label>
@@ -75,15 +77,17 @@
 
     <label>PIN <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" required></label>
     <button type="submit" class="primary" id="sign-button" disabled>Firmar</button>
-    <p id="sign-result" role="status"></p>
+    <div id="sign-result" role="status"></div>
   </form>
 
   <section id="verify" class="panel" hidden>
     <div class="row">
       <button type="button" id="pick-verify">Elegir PDF o firma .p7s…</button>
-      <span id="verify-name" class="muted">No necesita la cédula</span>
+      <span id="verify-name" class="muted">o arrastralo acá. No necesita la cédula</span>
     </div>
     <div id="verify-result" role="status"></div>
   </section>
+
+  <div id="drop-overlay" hidden><p id="drop-text"></p></div>
 </body>
 </html>

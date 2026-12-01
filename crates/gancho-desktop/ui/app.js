@@ -1,20 +1,30 @@
 // Window logic. Card and file work happens in Rust (src/main.rs) through
 // `invoke`; this file only collects input and shows results.
 
-const { invoke } = window.__TAURI__.core;
+const { invoke, Channel } = window.__TAURI__.core;
 const { open, save } = window.__TAURI__.dialog;
+const { listen } = window.__TAURI__.event;
+const { getCurrentWebview } = window.__TAURI__.webview;
 
 const $ = (id) => document.getElementById(id);
 const pdfFilter = [{ name: "PDF", extensions: ["pdf"] }];
 const p7sFilter = [{ name: "Firma", extensions: ["p7s"] }];
 const baseName = (p) => p.split(/[\\/]/).pop();
 
-let input = null;
-let output = null;
-// The input is a PDF (signed inside) rather than any other file (signed
-// into a separate .p7s).
-let inputIsPdf = true;
+// Files to sign, each with where its signature goes and whether it is a
+// PDF (signed inside) rather than any other file (signed into a separate
+// .p7s).
+let files = [];
+// Folder for the signed copies of a batch; null means next to each original.
+let folder = null;
+// Save path picked for a single file; null means the default name.
+let singleOutput = null;
 let card = null;
+let signing = false;
+
+const anyPdf = () => files.some((f) => f.pdf);
+// The PDF whose page preview places the visible signature.
+const previewInput = () => files.find((f) => f.pdf)?.input ?? null;
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -76,70 +86,186 @@ async function refreshCard() {
 
 function updateSignButton() {
   const pinOk = /^[0-9]{4,8}$/.test($("pin").value);
-  $("sign-button").disabled = !(input && output && card && !card.pin_blocked && pinOk);
+  const ready = files.length > 0 && card && !card.pin_blocked && pinOk && !signing;
+  $("sign-button").disabled = !ready;
+  $("sign-button").textContent = files.length > 1 ? `Firmar ${files.length} archivos` : "Firmar";
+}
+
+async function updateOutputs() {
+  for (const f of files) {
+    const target = await invoke("default_output", { input: f.input, folder });
+    f.output = target.path;
+    f.pdf = target.pdf;
+  }
+  if (files.length === 1 && singleOutput) files[0].output = singleOutput;
+  renderFiles();
+  if (previewInput() !== place.input) loadPreview();
+  else updatePlacement();
+}
+
+function renderFiles() {
+  const list = $("file-list");
+  list.hidden = files.length === 0;
+  list.replaceChildren(
+    ...files.map((f) =>
+      el(
+        "li",
+        {},
+        el("span", { textContent: baseName(f.input), title: f.input }),
+        el("button", {
+          type: "button",
+          className: "link",
+          textContent: "Quitar",
+          disabled: signing,
+          onclick: () => removeFile(f.input),
+        }),
+      ),
+    ),
+  );
+  $("input-hint").textContent = files.length
+    ? "Podés agregar más o arrastrarlos acá"
+    : "o arrastralos a esta ventana";
+  $("pick-input").textContent = files.length ? "Agregar archivos…" : "Elegir archivos…";
+  for (const node of document.querySelectorAll(".pdf-only")) node.hidden = files.length > 0 && !anyPdf();
+  $("detached-note").hidden = !files.some((f) => !f.pdf);
+  $("output-row").hidden = files.length === 0;
+  if (files.length === 1) {
+    $("output-label").textContent = "Se guarda como";
+    $("output-name").textContent = baseName(files[0].output);
+    $("reset-output").hidden = true;
+  } else if (files.length > 1) {
+    $("output-label").textContent = "Se guardan";
+    $("output-name").textContent = folder ? `en ${baseName(folder)}` : "junto a cada original";
+    $("reset-output").hidden = !folder;
+  }
+  updateSignButton();
+}
+
+async function addFiles(paths) {
+  if (signing) return;
+  for (const input of paths) {
+    if (!files.some((f) => f.input === input)) files.push({ input, output: null, pdf: false });
+  }
+  if (files.length > 1) singleOutput = null;
+  $("sign-result").textContent = "";
+  await updateOutputs();
+}
+
+async function removeFile(input) {
+  files = files.filter((f) => f.input !== input);
+  if (files.length <= 1) singleOutput = null;
+  await updateOutputs();
 }
 
 async function pickInput() {
-  const path = await open({ multiple: false });
-  if (!path) return;
-  input = path;
-  const target = await invoke("default_output", { input });
-  output = target.path;
-  inputIsPdf = target.pdf;
-  for (const node of document.querySelectorAll(".pdf-only")) node.hidden = !inputIsPdf;
-  $("detached-note").hidden = inputIsPdf;
-  $("input-name").textContent = baseName(input);
-  $("input-name").className = "";
-  $("output-name").textContent = baseName(output);
-  $("output-row").hidden = false;
-  $("sign-result").textContent = "";
-  updateSignButton();
-  loadPreview();
+  const picked = await open({ multiple: true });
+  if (!picked) return;
+  await addFiles(Array.isArray(picked) ? picked : [picked]);
 }
 
 async function pickOutput() {
-  const path = await save({ defaultPath: output, filters: inputIsPdf ? pdfFilter : p7sFilter });
-  if (!path) return;
-  output = path;
-  $("output-name").textContent = baseName(output);
-  updateSignButton();
+  if (files.length === 1) {
+    const [f] = files;
+    const path = await save({ defaultPath: f.output, filters: f.pdf ? pdfFilter : p7sFilter });
+    if (!path) return;
+    singleOutput = path;
+  } else {
+    const dir = await open({ directory: true, defaultPath: folder ?? undefined });
+    if (!dir) return;
+    folder = dir;
+  }
+  await updateOutputs();
+}
+
+async function resetOutput() {
+  folder = null;
+  await updateOutputs();
 }
 
 async function sign(event) {
   event.preventDefault();
   const result = $("sign-result");
   const pin = $("pin").value;
-  $("pin").value = "";
-  $("sign-button").disabled = true;
-  $("refresh").disabled = true;
-  result.className = "muted";
+  const batch = files.map(({ input, output }) => ({ input, output }));
   const useTsa = timeSource() === "tsa";
   const lt = $("lt").checked;
-  result.textContent =
-    useTsa || lt ? "Firmando y consultando por internet…" : "Firmando…";
+  const working = useTsa || lt ? "Firmando y consultando por internet" : "Firmando";
+  $("pin").value = "";
+  signing = true;
+  renderFiles();
+  $("refresh").disabled = true;
+  result.className = "muted";
+  result.textContent = `${working}…`;
+  const progress = new Channel();
+  progress.onmessage = (i) => {
+    if (batch.length > 1) result.textContent = `${working} ${i + 1} de ${batch.length}…`;
+  };
   try {
-    const signed = await invoke("sign", {
+    const outcomes = await invoke("sign", {
       request: {
-        input,
-        output,
+        files: batch,
         pin,
         reason: $("reason").value,
         location: $("location").value,
-        visible: inputIsPdf && $("visible").checked,
-        page: place.doc ? place.page : null,
+        visible: anyPdf() && $("visible").checked,
+        // The last page is the default, so it stays the last page of
+        // every PDF in a batch, whatever its length.
+        page: place.doc && place.page !== place.count ? place.page : null,
         rect: place.doc ? place.rect : null,
         tsa: useTsa ? $("tsa").value : null,
-        lt: inputIsPdf && lt,
+        lt: anyPdf() && lt,
       },
+      progress,
     });
-    result.className = "ok";
-    result.replaceChildren(`Listo: ${signed.output}`);
-    for (const n of signed.notes) result.append(el("div", { className: "muted", textContent: n }));
+    showOutcomes(outcomes);
+    // Keep only what still needs signing, so it can be retried.
+    const signed = new Set(outcomes.filter((o) => o.saved).map((o) => o.input));
+    files = files.filter((f) => !signed.has(f.input));
+    if (files.length <= 1) singleOutput = null;
   } catch (e) {
     showError(result, e, "No se pudo firmar: ");
   }
+  signing = false;
+  await updateOutputs();
   // The tries counter may have changed either way.
   await refreshCard();
+}
+
+function showOutcomes(outcomes) {
+  const result = $("sign-result");
+  const notes = (o) => o.notes.map((n) => el("div", { className: "muted", textContent: n }));
+  if (outcomes.length === 1) {
+    const [o] = outcomes;
+    if (o.saved) {
+      result.className = "ok";
+      result.replaceChildren(`Listo: ${o.saved}`, ...notes(o));
+    } else {
+      showError(result, o.error);
+    }
+    return;
+  }
+  const failed = outcomes.filter((o) => o.error).length;
+  result.className = failed ? "bad" : "ok";
+  result.replaceChildren(
+    failed
+      ? `Se firmaron ${outcomes.length - failed} de ${outcomes.length} archivos.`
+      : `Listo: se firmaron los ${outcomes.length} archivos.`,
+    el(
+      "ul",
+      { className: "results" },
+      ...outcomes.map((o) => {
+        const li = el("li");
+        if (o.saved) {
+          li.className = "ok";
+          li.append(`✓ ${baseName(o.saved)}`, ...notes(o));
+        } else {
+          showError(li, o.error);
+          li.prepend(`✗ ${baseName(o.input)}: `);
+        }
+        return li;
+      }),
+    ),
+  );
 }
 
 // --- Placing the visible signature ------------------------------------------
@@ -155,6 +281,7 @@ const MAX_PREVIEW_HEIGHT = 440;
 
 let pdfjs = null;
 const place = {
+  input: null, // the file being previewed
   doc: null, // the PDF as pdf.js opened it
   page: 1,
   count: 0,
@@ -167,11 +294,12 @@ const place = {
 
 async function loadPreview() {
   const loading = ++place.loading;
-  place.doc?.destroy();
-  Object.assign(place, { doc: null, rect: null, viewport: null, failed: false });
+  const input = previewInput();
+  place.doc?.loadingTask.destroy();
+  Object.assign(place, { input, doc: null, rect: null, viewport: null, failed: false });
   updatePlacement();
   // Other files are signed into a separate .p7s, with nothing to place.
-  if (!input || !inputIsPdf) return;
+  if (!input) return;
   try {
     if (!pdfjs) {
       pdfjs = await import("./vendor/pdfjs/pdf.min.mjs");
@@ -179,7 +307,7 @@ async function loadPreview() {
     }
     const data = await invoke("read_pdf", { path: input });
     const doc = await pdfjs.getDocument({ data: new Uint8Array(data) }).promise;
-    if (loading !== place.loading) return doc.destroy();
+    if (loading !== place.loading) return doc.loadingTask.destroy();
     Object.assign(place, { doc, count: doc.numPages, page: doc.numPages });
     updatePlacement();
     await showPage();
@@ -192,12 +320,16 @@ async function loadPreview() {
 }
 
 function updatePlacement() {
-  $("placement").hidden = !inputIsPdf || !$("visible").checked || !(place.doc || place.failed);
+  $("placement").hidden = !anyPdf() || !$("visible").checked || !(place.doc || place.failed);
   for (const id of ["page-view", "page-prev", "page-next", "page-label"]) $(id).hidden = place.failed;
+  const pdfs = files.filter((f) => f.pdf).length;
   $("placement-hint").textContent = place.failed
     ? "No se pudo mostrar la vista previa. La firma va abajo a la izquierda de la última página."
-    : "Arrastrá el recuadro hasta donde va la firma. Tirá de la esquina para cambiar el tamaño.";
-  $("page-label").textContent = `Página ${place.page} de ${place.count}`;
+    : pdfs > 1
+      ? `Arrastrá el recuadro hasta donde va la firma; va en el mismo lugar en los ${pdfs} PDFs (en la última página de cada uno, salvo que elijas otra). Tirá de la esquina para cambiar el tamaño.`
+      : "Arrastrá el recuadro hasta donde va la firma. Tirá de la esquina para cambiar el tamaño.";
+  const shown = pdfs > 1 && place.input ? ` de ${baseName(place.input)}` : "";
+  $("page-label").textContent = `Página ${place.page} de ${place.count}${shown}`;
   $("page-prev").disabled = place.page <= 1;
   $("page-next").disabled = place.page >= place.count;
 }
@@ -340,7 +472,10 @@ window.addEventListener("resize", () => {
 // other half of a .p7s pair isn't next to it, Rust asks for it (`need`).
 async function pickVerify() {
   const path = await open({ multiple: false });
-  if (!path) return;
+  if (path) await verifyPath(path);
+}
+
+async function verifyPath(path) {
   $("verify-name").textContent = baseName(path);
   $("verify-name").className = "";
   const out = $("verify-result");
@@ -395,6 +530,40 @@ function renderCheck(c, i, all) {
 
 // --- Wiring ---------------------------------------------------------------
 
+// --- Files from outside: drag-and-drop and "Open with Gancho" -------------
+
+const signTabShown = () => !$("sign").hidden;
+
+function showDropOverlay(paths) {
+  $("drop-text").textContent = !signTabShown()
+    ? "Soltá el archivo para verificarlo"
+    : paths.length === 1
+      ? "Soltá el archivo para firmarlo"
+      : `Soltá los ${paths.length} archivos para firmarlos`;
+  $("drop-overlay").hidden = false;
+}
+
+async function dropped(paths) {
+  $("drop-overlay").hidden = true;
+  if (!paths.length) return;
+  if (signTabShown()) await addFiles(paths);
+  else await verifyPath(paths[0]);
+}
+
+getCurrentWebview().onDragDropEvent(({ payload }) => {
+  if (payload.type === "enter") showDropOverlay(payload.paths);
+  else if (payload.type === "leave") $("drop-overlay").hidden = true;
+  else if (payload.type === "drop") dropped(payload.paths);
+});
+
+// Files opened with Gancho from Finder or Explorer go to the signing list.
+async function takeOpenedFiles() {
+  const paths = await invoke("take_opened_files");
+  if (!paths.length) return;
+  showTab("sign");
+  await addFiles(paths);
+}
+
 function showTab(name) {
   const signing = name === "sign";
   $("tab-sign").setAttribute("aria-selected", signing);
@@ -408,6 +577,7 @@ $("tab-sign").addEventListener("click", () => showTab("sign"));
 $("tab-verify").addEventListener("click", () => showTab("verify"));
 $("pick-input").addEventListener("click", pickInput);
 $("pick-output").addEventListener("click", pickOutput);
+$("reset-output").addEventListener("click", resetOutput);
 $("pick-verify").addEventListener("click", pickVerify);
 $("pin").addEventListener("input", updateSignButton);
 $("visible").addEventListener("change", () => {
@@ -427,3 +597,4 @@ for (const radio of document.querySelectorAll('input[name="time"]')) {
 $("sign").addEventListener("submit", sign);
 
 refreshCard();
+listen("opened-files", takeOpenedFiles).then(takeOpenedFiles);

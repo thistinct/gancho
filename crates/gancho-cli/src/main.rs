@@ -10,8 +10,9 @@ use gancho_core::Signer;
 use gancho_core::appearance::Appearance;
 use gancho_core::ca;
 use gancho_core::cades::{DetachedOptions, looks_like_pdf, sign_detached};
+use gancho_core::cms::CmsError;
 use gancho_core::ltv::add_validation_data;
-use gancho_core::pdf::{SignOptions, sign_pdf_lt, sign_pdf_timestamped};
+use gancho_core::pdf::{PdfError, SignOptions, sign_pdf_lt, sign_pdf_timestamped};
 use gancho_core::revocation::{HttpFetch, Source, Status};
 use gancho_core::tsp::{DEFAULT_TSA_URL, HttpTsa, TimestampAuthority};
 use gancho_core::verify::{
@@ -59,9 +60,10 @@ enum Command {
     Certs,
     /// Ask for the PIN, sign a test message on the card and verify it.
     SelfTest,
-    /// Sign a file with the card. A PDF gets the signature inside it
-    /// (PAdES-B-B, as Adobe Reader expects); any other file gets a separate
-    /// `.p7s` signature next to it (CAdES-B-B).
+    /// Sign one or more files with the card (several take a single PIN
+    /// entry). A PDF gets the signature inside it (PAdES-B-B, as Adobe
+    /// Reader expects); any other file gets a separate `.p7s` signature next
+    /// to it (CAdES-B-B).
     Sign(SignArgs),
     /// Check the signatures in a PDF, or a `.p7s` signature (no card needed).
     Verify(VerifyArgs),
@@ -107,12 +109,17 @@ struct VerifyArgs {
 
 #[derive(clap::Args)]
 struct SignArgs {
-    /// File to sign: a PDF, or any other file for a `.p7s` signature.
-    input: PathBuf,
-    /// Where to write the signed PDF or the `.p7s` (default:
-    /// `<name>-firmado.pdf`, or `<file>.p7s`, next to the input).
-    #[arg(short, long)]
+    /// Files to sign: PDFs, or any other file for a `.p7s` signature.
+    #[arg(required = true, value_name = "INPUT")]
+    inputs: Vec<PathBuf>,
+    /// Where to write the signed PDF or the `.p7s`, when signing a single
+    /// file (default: `<name>-firmado.pdf`, or `<file>.p7s`, next to the
+    /// input).
+    #[arg(short, long, conflicts_with = "output_dir")]
     output: Option<PathBuf>,
+    /// Folder for the signed files (default: next to each input).
+    #[arg(long, value_name = "DIR")]
+    output_dir: Option<PathBuf>,
     /// Write a separate `.p7s` signature even for a PDF, leaving the PDF
     /// untouched.
     #[arg(long)]
@@ -181,24 +188,29 @@ fn parse_rect(s: &str) -> std::result::Result<[f32; 4], String> {
 }
 
 impl SignArgs {
-    /// Whether this makes a `.p7s` rather than a signed PDF. Checked
-    /// before the PIN is asked for, as are the PDF-only options.
-    fn detached(&self, input: &[u8]) -> Result<bool> {
-        let detached = self.detached || !looks_like_pdf(input);
-        if detached {
-            let pdf_only = [
-                ("--reason", self.reason.is_some()),
-                ("--location", self.location.is_some()),
-                ("--visible", self.visible),
-                ("--page", self.page.is_some()),
-                ("--rect", self.rect.is_some()),
-                ("--lt", self.lt),
-            ];
-            if let Some((flag, _)) = pdf_only.iter().find(|(_, set)| *set) {
-                bail!("{flag} only applies when signing inside a PDF, not to a .p7s signature");
-            }
+    /// Whether `input` gets a `.p7s` rather than a signed PDF.
+    fn detached(&self, input: &[u8]) -> bool {
+        self.detached || !looks_like_pdf(input)
+    }
+
+    /// Refuses PDF-only options when no file will be signed inside a PDF.
+    /// In a mixed batch they apply to the PDFs.
+    fn check_pdf_only(&self, jobs: &[SignJob]) -> Result<()> {
+        if jobs.iter().any(|j| !j.detached) {
+            return Ok(());
         }
-        Ok(detached)
+        let pdf_only = [
+            ("--reason", self.reason.is_some()),
+            ("--location", self.location.is_some()),
+            ("--visible", self.visible),
+            ("--page", self.page.is_some()),
+            ("--rect", self.rect.is_some()),
+            ("--lt", self.lt),
+        ];
+        if let Some((flag, _)) = pdf_only.iter().find(|(_, set)| *set) {
+            bail!("{flag} only applies when signing inside a PDF, not to a .p7s signature");
+        }
+        Ok(())
     }
 }
 
@@ -247,12 +259,10 @@ fn run_native(command: Command, reader: Option<&str>) -> Result<()> {
         }
         Command::SelfTest => self_test(&mut native_signer(reader)?)?,
         Command::Sign(args) => {
-            // Read the file and check the options before asking for the PIN
-            // so a typo doesn't cost a PIN entry.
-            let input = read_file(&args.input)?;
-            args.detached(&input)?;
-            args.tsa_url()?;
-            sign_file(&mut native_signer(reader)?, &args, &input)?;
+            // Read the files and check the options before asking for the
+            // PIN so a typo doesn't cost a PIN entry.
+            let jobs = sign_jobs(&args)?;
+            sign_files(&mut native_signer(reader)?, &args, jobs)?;
         }
         Command::Verify(_) | Command::Ltv(_) => unreachable!("handled before connecting"),
     }
@@ -292,13 +302,11 @@ fn run_pkcs11(command: Command, module_path: Option<PathBuf>) -> Result<()> {
             self_test(&mut signer)?;
         }
         Command::Sign(args) => {
-            let input = read_file(&args.input)?;
-            args.detached(&input)?;
-            args.tsa_url()?;
+            let jobs = sign_jobs(&args)?;
             let slot = module.first_token()?;
             let pin = rpassword::prompt_password("PIN: ")?;
             let mut signer = module.signer(slot, pin.into())?;
-            sign_file(&mut signer, &args, &input)?;
+            sign_files(&mut signer, &args, jobs)?;
         }
         Command::Verify(_) | Command::Ltv(_) => {
             unreachable!("handled before loading the module")
@@ -323,13 +331,61 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<()> {
-    let detached = args.detached(input)?;
-    let output = match &args.output {
-        Some(p) => p.clone(),
-        None if detached => p7s_path(&args.input),
-        None => default_output(&args.input),
-    };
+/// A file to sign: where it comes from, its contents, where the signature
+/// goes and whether that is a separate `.p7s`.
+struct SignJob {
+    input: PathBuf,
+    data: Vec<u8>,
+    output: PathBuf,
+    detached: bool,
+}
+
+/// Reads every input, works out every output and checks the options, so
+/// that mistakes are reported before the PIN is asked for.
+fn sign_jobs(args: &SignArgs) -> Result<Vec<SignJob>> {
+    if args.output.is_some() && args.inputs.len() > 1 {
+        bail!("--output takes a single input; use --output-dir to sign several files");
+    }
+    args.tsa_url()?;
+    let mut jobs: Vec<SignJob> = Vec::with_capacity(args.inputs.len());
+    for input in &args.inputs {
+        let data = read_file(input)?;
+        let detached = args.detached(&data);
+        let default = if detached {
+            p7s_path(input)
+        } else {
+            default_output(input)
+        };
+        let output = match (&args.output, &args.output_dir) {
+            (Some(p), _) => p.clone(),
+            (None, Some(dir)) => dir.join(default.file_name().unwrap_or_default()),
+            (None, None) => default,
+        };
+        if args.inputs.iter().any(|i| same_file(i, &output)) {
+            bail!("{} would overwrite an input", output.display());
+        }
+        if let Some(other) = jobs.iter().find(|j| same_file(&j.output, &output)) {
+            bail!(
+                "{} and {} would both be written to {}",
+                other.input.display(),
+                input.display(),
+                output.display()
+            );
+        }
+        jobs.push(SignJob {
+            input: input.clone(),
+            data,
+            output,
+            detached,
+        });
+    }
+    args.check_pdf_only(&jobs)?;
+    Ok(jobs)
+}
+
+/// Signs each job with the same signer (one PIN entry). A file that fails
+/// doesn't stop the others; a problem that would fail them all does.
+fn sign_files(signer: &mut dyn Signer, args: &SignArgs, jobs: Vec<SignJob>) -> Result<()> {
     let extra = read_certificates(&args.cas)?;
     let mut pool: Vec<&[u8]> = ca::BUNDLED.to_vec();
     pool.extend(extra.iter().map(Vec::as_slice));
@@ -341,19 +397,10 @@ fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<(
     }
     let tsa_url = args.tsa_url()?;
     let mut tsa = tsa_url.clone().map(HttpTsa);
-    let tsa = tsa.as_mut().map(|t| t as &mut dyn TimestampAuthority);
-    if detached {
-        let options = DetachedOptions {
-            chain,
-            ..Default::default()
-        };
-        let p7s = sign_detached(input, signer, &options, tsa)
-            .with_context(|| format!("signing {}", args.input.display()))?;
-        std::fs::write(&output, p7s).with_context(|| format!("writing {}", output.display()))?;
-        println!("signature: {}", output.display());
-        print_time_source(tsa_url.as_deref());
-        return Ok(());
-    }
+    let detached_options = DetachedOptions {
+        chain: chain.clone(),
+        ..Default::default()
+    };
     let options = SignOptions {
         reason: args.reason.clone(),
         location: args.location.clone(),
@@ -366,21 +413,32 @@ fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<(
         ),
         ..Default::default()
     };
-    let context = || format!("signing {}", args.input.display());
-    let signed = if args.lt {
-        let (signed, warnings) =
-            sign_pdf_lt(input, signer, &options, tsa, &mut HttpFetch).with_context(context)?;
-        for w in warnings {
-            eprintln!("note: {w}");
+    let total = jobs.len();
+    let mut failed = 0;
+    for job in &jobs {
+        let tsa = tsa.as_mut().map(|t| t as &mut dyn TimestampAuthority);
+        let result = if job.detached {
+            sign_detached(&job.data, signer, &detached_options, tsa)
+                .map_err(PdfError::from)
+                .with_context(|| format!("signing {}", job.input.display()))
+                .and_then(|p7s| write(&job.output, p7s))
+                .map(|()| println!("signature: {}", job.output.display()))
+        } else {
+            sign_pdf(signer, args, &options, tsa, job)
+        };
+        match result {
+            Ok(()) => {}
+            // A card, PIN, timestamp server or revocation check problem
+            // would fail every remaining file too.
+            Err(e) if fails_every_file(&e) || total == 1 => return Err(e),
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                failed += 1;
+            }
         }
-        signed
-    } else {
-        sign_pdf_timestamped(input, signer, &options, tsa).with_context(context)?
-    };
-    std::fs::write(&output, signed).with_context(|| format!("writing {}", output.display()))?;
-    println!("signed: {}", output.display());
+    }
     print_time_source(tsa_url.as_deref());
-    if args.lt {
+    if args.lt && jobs.iter().any(|j| !j.detached) {
         println!("long-term validation data: included");
         if tsa_url.is_none() {
             eprintln!(
@@ -388,7 +446,51 @@ fn sign_file(signer: &mut dyn Signer, args: &SignArgs, input: &[u8]) -> Result<(
             );
         }
     }
+    if failed > 0 {
+        bail!("{failed} of {total} files could not be signed");
+    }
     Ok(())
+}
+
+fn sign_pdf(
+    signer: &mut dyn Signer,
+    args: &SignArgs,
+    options: &SignOptions,
+    tsa: Option<&mut dyn TimestampAuthority>,
+    job: &SignJob,
+) -> Result<()> {
+    let context = || format!("signing {}", job.input.display());
+    let signed = if args.lt {
+        let (signed, warnings) =
+            sign_pdf_lt(&job.data, signer, options, tsa, &mut HttpFetch).with_context(context)?;
+        for w in warnings {
+            eprintln!("note: {w}");
+        }
+        signed
+    } else {
+        sign_pdf_timestamped(&job.data, signer, options, tsa).with_context(context)?
+    };
+    write(&job.output, signed)?;
+    println!("signed: {}", job.output.display());
+    Ok(())
+}
+
+fn write(path: &Path, bytes: Vec<u8>) -> Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+}
+
+fn fails_every_file(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<PdfError>(),
+        Some(PdfError::Cms(CmsError::Sign(_) | CmsError::Timestamp(_)) | PdfError::Ltv(_))
+    )
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 fn print_time_source(tsa_url: Option<&str>) {

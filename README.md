@@ -39,7 +39,9 @@ cargo run -p gancho -- self-test   # asks for the PIN, signs a test message, ver
 cargo run -p gancho -- sign samples/ejemplo.pdf   # writes samples/ejemplo-firmado.pdf
 ```
 
-`sign` also takes `-o OUT.pdf`, `--reason "Conformidad"` and `--location "Montevideo"`. The issuing CA certificates are embedded so readers can connect the signer to the national root.
+Several files sign with a single PIN entry: `gancho sign a.pdf b.pdf contrato.docx` signs each one next to its original, or into `--output-dir DIR`. Every path is checked before the PIN is asked for; a file that can't be signed is reported and the rest carry on, while a card, PIN, timestamp server or revocation check error stops the batch. In a mixed batch the PDF-only options apply to the PDFs.
+
+`sign` also takes `-o OUT.pdf` (single file), `--reason "Conformidad"` and `--location "Montevideo"`. The issuing CA certificates are embedded so readers can connect the signer to the national root.
 
 Add `--visible` for a signature box with your name and the date (bottom-left of the last page; `--page N` and `--rect x1,y1,x2,y2` in points move it).
 
@@ -67,7 +69,7 @@ cargo run -p gancho -- verify samples/ejemplo-firmado.pdf   # no card needed
 cargo run -p gancho-desktop
 ```
 
-It shows the cédula's holder, validity and PIN tries; signs a chosen PDF (reason, location, visible box optional; the time from the computer's clock or a timestamp server; long-term validity optional) next to the original as `-firmado.pdf`, with a page preview where you pick the page and drag or resize the visible box (drawn with pdf.js, vendored in `ui/vendor/pdfjs`, Apache-2.0); signs any other file into a `.p7s` next to it; and verifies signed PDFs and `.p7s` signatures. macOS and Windows need nothing extra; Linux also needs `libwebkit2gtk-4.1-dev`. `cargo install tauri-cli` then `cargo tauri build` in `crates/gancho-desktop` makes an installable `.app`/`.dmg`.
+It shows the cédula's holder, validity and PIN tries; signs one or more files with a single PIN entry, next to each original or into a chosen folder: PDFs (reason, location, visible box optional; the time from the computer's clock or a timestamp server; long-term validity optional) as `-firmado.pdf`, with a page preview where you pick the page and drag or resize the visible box (drawn with pdf.js, vendored in `ui/vendor/pdfjs`, Apache-2.0); signs any other file into a `.p7s` next to it; and verifies signed PDFs and `.p7s` signatures. In a batch the visible box goes in the same spot on every PDF (on each one's last page unless you pick another). Files can be dropped onto the window (on Firmar they join the list to sign, on Verificar the file is checked). The installers register Gancho for PDFs, so "Open with › Gancho" in Finder, Explorer or the Linux file manager (or dropping a PDF on the Dock icon) adds it to the signing list; a second launch hands its files to the window that's already open. Gancho registers as an alternative PDF app and doesn't take over as the default viewer. macOS and Windows need nothing extra; Linux also needs `libwebkit2gtk-4.1-dev`. `cargo install tauri-cli` then `cargo tauri build` in `crates/gancho-desktop` makes an installable `.app`/`.dmg`.
 
 On Linux, also install `pcscd` and the headers (`libpcsclite-dev` on Debian/Ubuntu).
 

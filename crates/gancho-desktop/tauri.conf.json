@@ -37,11 +37,24 @@
     "shortDescription": "Firmar PDFs con la cédula uruguaya",
     "linux": {
       "deb": {
-        "depends": ["pcscd"]
+        "depends": ["pcscd"],
+        "desktopTemplate": "gancho.desktop"
       },
       "rpm": {
-        "depends": ["pcsc-lite"]
+        "depends": ["pcsc-lite"],
+        "desktopTemplate": "gancho.desktop"
       }
-    }
+    },
+    "fileAssociations": [
+      {
+        "ext": ["pdf"],
+        "contentTypes": ["com.adobe.pdf"],
+        "name": "PDF",
+        "description": "Documento PDF",
+        "mimeType": "application/pdf",
+        "role": "Viewer",
+        "rank": "Alternate"
+      }
+    ]
   }
 }
