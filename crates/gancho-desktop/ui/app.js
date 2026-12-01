@@ -21,10 +21,16 @@ let folder = null;
 let singleOutput = null;
 let card = null;
 let signing = false;
+// The file picked in the list, shown in the middle of the window.
+let selected = null;
 
 const anyPdf = () => files.some((f) => f.pdf);
-// The PDF whose page preview places the visible signature.
-const previewInput = () => files.find((f) => f.pdf)?.input ?? null;
+const selectedFile = () => files.find((f) => f.input === selected) ?? null;
+// The PDF whose page preview places the visible signature: the picked one,
+// or the first PDF while a file that isn't one is picked.
+const previewInput = () =>
+  (selectedFile()?.pdf ? selected : files.find((f) => f.pdf)?.input) ?? null;
+const extension = (p) => (/\.([^.\\/]{1,5})$/.exec(p)?.[1] ?? "").toUpperCase();
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -35,9 +41,9 @@ function el(tag, attrs = {}, ...children) {
 
 // Shows an error from Rust: a short message, with the technical details
 // (reader names, card answers) folded away for when someone asks for them.
-function showError(target, e, prefix = "") {
+function showError(target, e, prefix = "", className = "bad") {
   const message = e?.message ?? `${prefix}${e}`;
-  target.className = "bad";
+  target.className = className;
   target.replaceChildren(message);
   if (e?.details) {
     target.append(
@@ -55,6 +61,7 @@ function showError(target, e, prefix = "") {
 
 async function refreshCard() {
   $("refresh").disabled = true;
+  setChip("busy", "Buscando la cédula…");
   $("card-status").textContent = "Buscando la cédula…";
   $("card-status").className = "muted";
   $("card-status").hidden = false;
@@ -62,24 +69,48 @@ async function refreshCard() {
   card = null;
   try {
     card = await invoke("card");
-    $("card-name").textContent = card.name ?? card.subject;
+    const name = card.name ?? card.subject;
+    $("card-name").textContent = name;
     $("card-validity").textContent = `${card.valid_from.slice(0, 10)} al ${card.valid_until.slice(0, 10)}`;
     $("card-validity").className = card.expired ? "bad" : "";
     if (card.expired) $("card-validity").textContent += " (vencido)";
-    $("card-pin").textContent = card.pin_blocked
-      ? "bloqueado"
+    const pin = card.pin_blocked
+      ? "PIN bloqueado"
       : card.pin_tries == null
-        ? "ya ingresado"
-        : `${card.pin_tries} intentos disponibles`;
+        ? "PIN ya ingresado"
+        : card.pin_tries === 1
+          ? "queda 1 intento de PIN"
+          : `${card.pin_tries} intentos de PIN`;
+    $("card-pin").textContent = pin;
     $("card-pin").className = card.pin_blocked || card.pin_tries === 1 ? "bad" : "";
+    $("card-reader").textContent = card.reader;
     $("card-status").hidden = true;
     $("card-details").hidden = false;
     $("sig-name").textContent = card.name ?? "tu nombre";
+    const state = card.pin_blocked ? "bad" : card.expired || card.pin_tries === 1 ? "warn" : "ok";
+    setChip(state, card.expired ? `${name} · certificado vencido` : `${name} · ${pin}`);
+    // A blocked PIN stops all signing, so it doesn't wait for a click.
+    if (card.pin_blocked) showCardPanel(true);
   } catch (e) {
     showError($("card-status"), e);
+    // The whole message is in the panel; the top bar only says where to look.
+    setChip("bad", "Revisá la cédula");
+    showCardPanel(true);
   }
   $("refresh").disabled = false;
   updateSignButton();
+}
+
+// The card's state sits in the top bar; its details open below it.
+function setChip(state, text) {
+  $("card-chip").dataset.state = state;
+  $("card-chip-text").textContent = text;
+  $("card-chip").title = text;
+}
+
+function showCardPanel(show) {
+  $("card").hidden = !show;
+  $("card-chip").setAttribute("aria-expanded", show);
 }
 
 // --- Sign -----------------------------------------------------------------
@@ -100,45 +131,72 @@ async function updateOutputs() {
   if (files.length === 1 && singleOutput) files[0].output = singleOutput;
   renderFiles();
   if (previewInput() !== place.input) loadPreview();
-  else updatePlacement();
+  else updateStage();
 }
 
 function renderFiles() {
+  if (!selectedFile()) selected = files[0]?.input ?? null;
   const list = $("file-list");
   list.hidden = files.length === 0;
   list.replaceChildren(
-    ...files.map((f) =>
-      el(
+    ...files.map((f) => {
+      const ext = extension(f.input);
+      const li = el(
         "li",
-        {},
-        el("span", { textContent: baseName(f.input), title: f.input }),
+        { title: f.input, onclick: () => selectFile(f.input) },
+        el("span", { className: `badge${f.pdf ? " pdf" : ""}`, textContent: ext || "ARCH" }),
+        el(
+          "span",
+          { className: "meta" },
+          el("span", { className: "name", textContent: baseName(f.input) }),
+          el("span", { className: "out", textContent: f.output ? `→ ${baseName(f.output)}` : "" }),
+        ),
         el("button", {
           type: "button",
-          className: "link",
-          textContent: "Quitar",
+          className: "remove",
+          textContent: "×",
+          title: "Quitar",
+          ariaLabel: `Quitar ${baseName(f.input)}`,
           disabled: signing,
-          onclick: () => removeFile(f.input),
+          onclick: (e) => {
+            e.stopPropagation();
+            removeFile(f.input);
+          },
         }),
-      ),
-    ),
+      );
+      li.setAttribute("aria-current", f.input === selected);
+      return li;
+    }),
   );
-  $("input-hint").textContent = files.length
-    ? "Podés agregar más o arrastrarlos acá"
-    : "o arrastralos a esta ventana";
-  $("pick-input").textContent = files.length ? "Agregar archivos…" : "Elegir archivos…";
+  $("files-cap").textContent = files.length ? `Archivos · ${files.length}` : "Archivos";
+  $("input-hint").textContent = files.length ? "Arrastrá más archivos acá" : "Arrastrá archivos a esta ventana";
   for (const node of document.querySelectorAll(".pdf-only")) node.hidden = files.length > 0 && !anyPdf();
-  $("detached-note").hidden = !files.some((f) => !f.pdf);
   $("output-row").hidden = files.length === 0;
   if (files.length === 1) {
     $("output-label").textContent = "Se guarda como";
-    $("output-name").textContent = baseName(files[0].output);
+    $("output-name").textContent = baseName(files[0].output ?? "");
+    $("output-name").className = "typed";
     $("reset-output").hidden = true;
   } else if (files.length > 1) {
     $("output-label").textContent = "Se guardan";
-    $("output-name").textContent = folder ? `en ${baseName(folder)}` : "junto a cada original";
+    $("output-name").textContent = folder ? baseName(folder) : "junto a cada original";
+    $("output-name").className = folder ? "typed" : "";
+    $("output-label").textContent = folder ? "Se guardan en" : "Se guardan";
     $("reset-output").hidden = !folder;
   }
+  $("pick-output").textContent = files.length > 1 ? "Elegir carpeta…" : "Cambiar…";
   updateSignButton();
+}
+
+function selectFile(input) {
+  if (input === selected) return;
+  selected = input;
+  renderFiles();
+  if (previewInput() !== place.input) loadPreview();
+  else {
+    updateStage();
+    showPage();
+  }
 }
 
 async function addFiles(paths) {
@@ -147,7 +205,8 @@ async function addFiles(paths) {
     if (!files.some((f) => f.input === input)) files.push({ input, output: null, pdf: false });
   }
   if (files.length > 1) singleOutput = null;
-  $("sign-result").textContent = "";
+  if (!signing) setResult(null);
+  selected = paths.find((p) => files.some((f) => f.input === p)) ?? selected;
   await updateOutputs();
 }
 
@@ -194,11 +253,14 @@ async function sign(event) {
   signing = true;
   renderFiles();
   $("refresh").disabled = true;
-  result.className = "muted";
-  result.textContent = `${working}…`;
+  $("sign-button").textContent = "Firmando…";
+  setResult("muted", `${working}…`);
   const progress = new Channel();
   progress.onmessage = (i) => {
-    if (batch.length > 1) result.textContent = `${working} ${i + 1} de ${batch.length}…`;
+    if (batch.length > 1) {
+      result.textContent = `${working} ${i + 1} de ${batch.length}…`;
+      $("sign-button").textContent = `Firmando ${i + 1} de ${batch.length}…`;
+    }
   };
   try {
     const outcomes = await invoke("sign", {
@@ -223,7 +285,7 @@ async function sign(event) {
     files = files.filter((f) => !signed.has(f.input));
     if (files.length <= 1) singleOutput = null;
   } catch (e) {
-    showError(result, e, "No se pudo firmar: ");
+    showError(result, e, "No se pudo firmar: ", "banner bad");
   }
   signing = false;
   await updateOutputs();
@@ -231,25 +293,35 @@ async function sign(event) {
   await refreshCard();
 }
 
+// The banner above the page: progress while signing, then what happened.
+// `null` hides it.
+function setResult(kind, ...content) {
+  const result = $("sign-result");
+  result.hidden = kind == null;
+  result.className = `banner ${kind ?? ""}`;
+  result.replaceChildren(...content);
+  // The page gets more or less room.
+  showPage();
+}
+
 function showOutcomes(outcomes) {
   const result = $("sign-result");
   const notes = (o) => o.notes.map((n) => el("div", { className: "muted", textContent: n }));
   if (outcomes.length === 1) {
     const [o] = outcomes;
-    if (o.saved) {
-      result.className = "ok";
-      result.replaceChildren(`Listo: ${o.saved}`, ...notes(o));
-    } else {
-      showError(result, o.error);
+    if (o.saved) setResult("ok", `✓ Firmado: ${o.saved}`, ...notes(o));
+    else {
+      setResult("bad");
+      showError(result, o.error, "", "banner bad");
     }
     return;
   }
   const failed = outcomes.filter((o) => o.error).length;
-  result.className = failed ? "bad" : "ok";
-  result.replaceChildren(
+  setResult(
+    failed ? "bad" : "ok",
     failed
-      ? `Se firmaron ${outcomes.length - failed} de ${outcomes.length} archivos.`
-      : `Listo: se firmaron los ${outcomes.length} archivos.`,
+      ? `Se firmaron ${outcomes.length - failed} de ${outcomes.length} archivos. Los que fallaron siguen en la lista.`
+      : `✓ Se firmaron los ${outcomes.length} archivos.`,
     el(
       "ul",
       { className: "results" },
@@ -277,7 +349,6 @@ function showOutcomes(outcomes) {
 
 const DEFAULT_BOX = { width: 220, height: 70, margin: 36 }; // points, as gancho-core
 const MIN_BOX = { width: 60, height: 24 };
-const MAX_PREVIEW_HEIGHT = 440;
 
 let pdfjs = null;
 const place = {
@@ -296,10 +367,15 @@ async function loadPreview() {
   const loading = ++place.loading;
   const input = previewInput();
   place.doc?.loadingTask.destroy();
-  Object.assign(place, { input, doc: null, rect: null, viewport: null, failed: false });
-  updatePlacement();
+  // The box keeps its spot when another PDF of the batch is shown: it goes
+  // in the same place in all of them.
+  Object.assign(place, { input, doc: null, viewport: null, failed: false });
+  updateStage();
   // Other files are signed into a separate .p7s, with nothing to place.
-  if (!input) return;
+  if (!input) {
+    place.rect = null;
+    return;
+  }
   try {
     if (!pdfjs) {
       pdfjs = await import("./vendor/pdfjs/pdf.min.mjs");
@@ -309,39 +385,57 @@ async function loadPreview() {
     const doc = await pdfjs.getDocument({ data: new Uint8Array(data) }).promise;
     if (loading !== place.loading) return doc.loadingTask.destroy();
     Object.assign(place, { doc, count: doc.numPages, page: doc.numPages });
-    updatePlacement();
+    updateStage();
     await showPage();
   } catch (e) {
     if (loading !== place.loading) return;
     console.error("gancho: preview", e);
     place.failed = true;
-    updatePlacement();
+    updateStage();
   }
 }
 
-function updatePlacement() {
-  $("placement").hidden = !anyPdf() || !$("visible").checked || !(place.doc || place.failed);
-  for (const id of ["page-view", "page-prev", "page-next", "page-label"]) $(id).hidden = place.failed;
-  const pdfs = files.filter((f) => f.pdf).length;
-  $("placement-hint").textContent = place.failed
-    ? "No se pudo mostrar la vista previa. La firma va abajo a la izquierda de la última página."
-    : pdfs > 1
-      ? `Arrastrá el recuadro hasta donde va la firma; va en el mismo lugar en los ${pdfs} PDFs (en la última página de cada uno, salvo que elijas otra). Tirá de la esquina para cambiar el tamaño.`
-      : "Arrastrá el recuadro hasta donde va la firma. Tirá de la esquina para cambiar el tamaño.";
-  const shown = pdfs > 1 && place.input ? ` de ${baseName(place.input)}` : "";
-  $("page-label").textContent = `Página ${place.page} de ${place.count}${shown}`;
+// What the middle of the window shows: a place to drop files, the page of
+// the picked PDF with the signature box, or a note for files signed into a
+// separate .p7s.
+function updateStage() {
+  const f = selectedFile();
+  $("empty").hidden = files.length > 0;
+  $("detached").hidden = !f || f.pdf;
+  $("preview").hidden = !f?.pdf;
+  if (f && !f.pdf) $("detached-name").textContent = baseName(f.output ?? `${f.input}.p7s`);
+  if (!f?.pdf) return;
+
+  const visible = $("visible").checked;
+  $("preview-name").textContent = place.input ? baseName(place.input) : "";
+  $("page-view").hidden = !place.doc;
+  $("pager").hidden = !place.doc || place.failed;
+  $("sheet").classList.toggle("no-box", !visible);
+  const pdfs = files.filter((p) => p.pdf).length;
+  $("placement-hint").textContent = !visible
+    ? "La firma va en el documento pero no se ve en ninguna página."
+    : place.failed
+      ? "No se pudo mostrar la vista previa. La firma va abajo a la izquierda de la última página."
+      : !place.doc
+        ? "Cargando la página…"
+        : pdfs > 1
+          ? `Arrastrá el recuadro hasta donde va la firma. Va en el mismo lugar en los ${pdfs} PDFs (en la última página de cada uno, salvo que elijas otra).`
+          : "Arrastrá el recuadro hasta donde va la firma; tirá de la esquina para cambiar el tamaño.";
+  $("page-label").textContent = `${place.page} de ${place.count}`;
   $("page-prev").disabled = place.page <= 1;
   $("page-next").disabled = place.page >= place.count;
 }
 
 async function showPage() {
-  if (!place.doc || $("placement").hidden) return;
+  if (!place.doc || $("preview").hidden || $("page-view").hidden) return;
   const doc = place.doc;
   const page = await doc.getPage(place.page);
   if (doc !== place.doc) return;
   const natural = page.getViewport({ scale: 1 });
-  const room = $("page-view").clientWidth - 22; // padding and border
-  const scale = Math.min(room / natural.width, MAX_PREVIEW_HEIGHT / natural.height);
+  const view = $("page-view");
+  const width = view.clientWidth - 36; // padding
+  const height = view.clientHeight - 36;
+  const scale = Math.max(0.1, Math.min(width / natural.width, height / natural.height));
   const viewport = page.getViewport({ scale });
   const ratio = window.devicePixelRatio || 1;
   const canvas = $("page-canvas");
@@ -456,7 +550,7 @@ function turnPage(delta) {
   const page = Math.min(Math.max(place.page + delta, 1), place.count);
   if (page === place.page) return;
   place.page = page;
-  updatePlacement();
+  updateStage();
   showPage();
 }
 
@@ -477,7 +571,7 @@ async function pickVerify() {
 
 async function verifyPath(path) {
   $("verify-name").textContent = baseName(path);
-  $("verify-name").className = "";
+  $("verify-name").className = "typed";
   const out = $("verify-result");
   out.replaceChildren(el("p", { className: "muted", textContent: "Verificando…" }));
   try {
@@ -498,33 +592,46 @@ async function verifyPath(path) {
       checks = await invoke("verify", { path, other });
     }
     if (checks.length === 0) {
-      out.replaceChildren(el("p", { className: "bad", textContent: "Este PDF no tiene firmas." }));
+      out.replaceChildren(el("div", { className: "bad-box bad", textContent: "Este PDF no tiene firmas." }));
       return;
     }
     out.replaceChildren(...checks.map(renderCheck));
   } catch (e) {
-    const p = el("p");
-    showError(p, e, "No se pudo verificar: ");
-    out.replaceChildren(p);
+    const box = el("div");
+    showError(box, e, "No se pudo verificar: ", "bad-box bad");
+    out.replaceChildren(box);
   }
 }
 
 function renderCheck(c, i, all) {
-  const lines = [
-    c.signer && `Firmante: ${c.signer}`,
-    c.time && `Fecha: ${c.time}`,
-    c.reason && `Motivo: ${c.reason}`,
-    c.location && `Lugar: ${c.location}`,
-  ].filter(Boolean);
+  const rows = [
+    ["Firmante", c.signer],
+    ["Fecha", c.time],
+    ["Motivo", c.reason],
+    ["Lugar", c.location],
+  ].filter(([, v]) => v);
+  const which = all.length > 1 ? `Firma ${i + 1} de ${all.length}` : "";
+  const field = c.field ?? "";
   return el(
-    "div",
-    { className: "sig" },
-    el("h3", {
-      className: c.valid ? "ok" : "bad",
-      textContent: `${c.valid ? "✓ Firma válida" : "✗ Firma no válida"} (${all.length > 1 ? `${i + 1} de ${all.length}, ` : ""}${c.field ?? `firma ${i + 1}`})`,
-    }),
-    ...lines.map((t) => el("div", { className: "muted", textContent: t })),
-    el("ul", {}, ...c.notes.map((n) => el("li", { className: n.ok ? "" : "bad", textContent: n.text }))),
+    "article",
+    { className: `report${c.valid ? "" : " invalid"}` },
+    el(
+      "div",
+      { className: "report-head" },
+      el("div", { className: "seal", textContent: c.valid ? "✓" : "✗", ariaHidden: "true" }),
+      el(
+        "div",
+        {},
+        el("h3", { textContent: c.valid ? "Firma válida" : "Firma no válida" }),
+        el("p", { textContent: [which, field].filter(Boolean).join(" · ") }),
+      ),
+    ),
+    rows.length
+      ? el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
+      : "",
+    c.notes.length
+      ? el("ul", { className: "checks" }, ...c.notes.map((n) => el("li", { className: n.ok ? "" : "bad", textContent: n.text })))
+      : "",
   );
 }
 
@@ -601,14 +708,22 @@ $("refresh").addEventListener("click", refreshCard);
 $("tab-sign").addEventListener("click", () => showTab("sign"));
 $("tab-verify").addEventListener("click", () => showTab("verify"));
 $("pick-input").addEventListener("click", pickInput);
+$("pick-input-big").addEventListener("click", pickInput);
+$("card-chip").addEventListener("click", () => showCardPanel($("card").hidden));
+document.addEventListener("click", (e) => {
+  if (!$("card").hidden && !e.target.closest(".card-wrap")) showCardPanel(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("card").hidden) {
+    showCardPanel(false);
+    $("card-chip").focus();
+  }
+});
 $("pick-output").addEventListener("click", pickOutput);
 $("reset-output").addEventListener("click", resetOutput);
 $("pick-verify").addEventListener("click", pickVerify);
 $("pin").addEventListener("input", updateSignButton);
-$("visible").addEventListener("change", () => {
-  updatePlacement();
-  showPage();
-});
+$("visible").addEventListener("change", updateStage);
 $("page-prev").addEventListener("click", () => turnPage(-1));
 $("page-next").addEventListener("click", () => turnPage(1));
 $("sig-box").addEventListener("pointerdown", startDrag);
@@ -617,12 +732,19 @@ function timeSource() {
   return document.querySelector('input[name="time"]:checked').value;
 }
 for (const radio of document.querySelectorAll('input[name="time"]')) {
-  radio.addEventListener("change", () => ($("tsa-row").hidden = timeSource() !== "tsa"));
+  radio.addEventListener("change", () => {
+    const tsa = timeSource() === "tsa";
+    $("tsa-row").hidden = !tsa;
+    $("time-help").textContent = tsa
+      ? "Un servidor certifica la hora de la firma. Necesita internet."
+      : "La hora del reloj de esta computadora.";
+  });
 }
 $("sign").addEventListener("submit", sign);
 $("update-install").addEventListener("click", installUpdate);
 $("update-later").addEventListener("click", () => ($("update").hidden = true));
 
+updateStage();
 refreshCard();
 listen("opened-files", takeOpenedFiles).then(takeOpenedFiles);
 checkUpdate();
