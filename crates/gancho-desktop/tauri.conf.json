@@ -12,9 +12,9 @@
       {
         "label": "main",
         "title": "Gancho",
-        "width": 560,
-        "height": 760,
-        "minWidth": 420,
+        "width": 1040,
+        "height": 720,
+        "minWidth": 800,
         "minHeight": 560
       }
     ],

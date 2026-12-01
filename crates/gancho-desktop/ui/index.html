@@ -8,90 +8,146 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <header>
-    <h1>Gancho</h1>
-    <p>Firmá PDFs y otros archivos con tu cédula de identidad.</p>
+  <header class="topbar">
+    <span class="brand"><img src="img/gancho.png" alt="" width="26" height="26"> Gancho</span>
+    <nav class="seg" role="tablist" aria-label="Modo">
+      <button type="button" role="tab" id="tab-sign" aria-selected="true">Firmar</button>
+      <button type="button" role="tab" id="tab-verify" aria-selected="false">Verificar</button>
+    </nav>
+    <div class="card-wrap">
+      <button type="button" class="chip" id="card-chip" aria-expanded="false" aria-controls="card" data-state="busy">
+        <span class="dot" aria-hidden="true"></span><span id="card-chip-text">Buscando la cédula…</span>
+      </button>
+      <section class="pop" id="card" aria-label="Cédula" hidden>
+        <div class="pop-head">
+          <h2>Cédula</h2>
+          <button type="button" class="link" id="refresh">Buscar de nuevo</button>
+        </div>
+        <div id="card-status" class="muted">Buscando la cédula…</div>
+        <dl id="card-details" hidden>
+          <dt>Titular</dt><dd id="card-name"></dd>
+          <dt>Vigencia</dt><dd id="card-validity"></dd>
+          <dt>PIN</dt><dd id="card-pin"></dd>
+          <dt>Lector</dt><dd id="card-reader"></dd>
+        </dl>
+      </section>
+    </div>
   </header>
 
   <aside id="update" class="update" role="status" hidden>
     <span id="update-text"></span>
-    <button type="button" class="primary" id="update-install">Actualizar y reiniciar</button>
     <button type="button" class="link" id="update-later">Ahora no</button>
+    <button type="button" class="primary small" id="update-install">Actualizar y reiniciar</button>
   </aside>
 
-  <section class="card" id="card">
-    <div class="card-head">
-      <h2>Cédula</h2>
-      <button type="button" class="link" id="refresh">Actualizar</button>
-    </div>
-    <p id="card-status" class="muted">Buscando la cédula…</p>
-    <dl id="card-details" hidden>
-      <dt>Titular</dt><dd id="card-name"></dd>
-      <dt>Vigencia</dt><dd id="card-validity"></dd>
-      <dt>PIN</dt><dd id="card-pin"></dd>
-    </dl>
-  </section>
+  <form id="sign" class="workspace" autocomplete="off">
+    <aside class="side">
+      <div class="side-scroll">
+        <div class="sec-head">
+          <span class="cap" id="files-cap">Archivos</span>
+          <button type="button" class="link" id="pick-input">Agregar…</button>
+        </div>
+        <ul id="file-list" class="files" hidden></ul>
+        <p id="input-hint" class="drop">Arrastrá archivos a esta ventana</p>
+        <p class="saveto" id="output-row" hidden>
+          <span id="output-label">Se guarda como</span>
+          <span id="output-name"></span>
+          <button type="button" class="link" id="pick-output">Cambiar…</button>
+          <button type="button" class="link" id="reset-output" hidden>Junto a los originales</button>
+        </p>
 
-  <nav class="tabs" role="tablist">
-    <button type="button" role="tab" id="tab-sign" aria-selected="true">Firmar</button>
-    <button type="button" role="tab" id="tab-verify" aria-selected="false">Verificar</button>
-  </nav>
-
-  <form id="sign" class="panel" autocomplete="off">
-    <div class="row">
-      <button type="button" id="pick-input">Elegir archivos…</button>
-      <span id="input-hint" class="muted">o arrastralos a esta ventana</span>
-    </div>
-    <ul id="file-list" class="files" hidden></ul>
-    <div class="row" id="output-row" hidden>
-      <span class="muted" id="output-label">Se guarda como</span>
-      <span id="output-name"></span>
-      <button type="button" class="link" id="pick-output">Cambiar…</button>
-      <button type="button" class="link" id="reset-output" hidden>Junto a los originales</button>
-    </div>
-
-    <p id="detached-note" class="muted" hidden>Lo que no es PDF se firma en un archivo aparte (.p7s) y el original no cambia. Para verificar esa firma hacen falta los dos archivos.</p>
-    <label class="pdf-only">Motivo <input id="reason" placeholder="Conformidad (opcional)"></label>
-    <label class="pdf-only">Lugar <input id="location" placeholder="Montevideo (opcional)"></label>
-    <label class="check pdf-only"><input type="checkbox" id="visible" checked> Mostrar la firma en el documento</label>
-    <div id="placement" class="placement" hidden>
-      <div class="pager">
-        <button type="button" id="page-prev" aria-label="Página anterior">‹</button>
-        <span id="page-label" class="muted"></span>
-        <button type="button" id="page-next" aria-label="Página siguiente">›</button>
-      </div>
-      <div class="page-view" id="page-view">
-        <div class="sheet" id="sheet">
-          <canvas id="page-canvas"></canvas>
-          <div class="sig-box" id="sig-box" tabindex="0" role="group"
-               aria-label="Recuadro de la firma. Movelo con las flechas; con Mayúsculas cambia el tamaño.">
-            <span>Firmado digitalmente por</span>
-            <strong id="sig-name">tu nombre</strong>
-            <div class="sig-handle" id="sig-handle" aria-hidden="true"></div>
+        <div class="opts">
+          <span class="cap">Datos de la firma</span>
+          <div class="two pdf-only">
+            <label class="field"><span class="cap">Motivo</span><input class="input" id="reason" placeholder="Conformidad"></label>
+            <label class="field"><span class="cap">Lugar</span><input class="input" id="location" placeholder="Montevideo"></label>
+          </div>
+          <fieldset class="field">
+            <legend class="cap">Hora de la firma</legend>
+            <div class="seg seg-radio">
+              <label><input type="radio" name="time" value="local" checked><span>Esta computadora</span></label>
+              <label><input type="radio" name="time" value="tsa"><span>Sello de servidor</span></label>
+            </div>
+            <p class="help" id="time-help">La hora del reloj de esta computadora.</p>
+            <label class="field" id="tsa-row" hidden><span class="cap">Servidor de sello de tiempo</span><input class="input" id="tsa" value="http://timestamp.digicert.com"></label>
+          </fieldset>
+          <div class="pdf-only field">
+            <label class="toggle"><input type="checkbox" role="switch" id="lt"> Validez a largo plazo</label>
+            <p class="help">Guarda el estado del certificado para poder verificar la firma después de que venza. Necesita internet.</p>
           </div>
         </div>
       </div>
-      <p class="muted hint" id="placement-hint">Arrastrá el recuadro hasta donde va la firma. Tirá de la esquina para cambiar el tamaño.</p>
-    </div>
-    <fieldset class="choice">
-      <legend>Hora de la firma</legend>
-      <label class="check"><input type="radio" name="time" value="local" checked> Hora de esta computadora</label>
-      <label class="check"><input type="radio" name="time" value="tsa"> Sello de tiempo de un servidor (certifica la hora, necesita internet)</label>
-      <label id="tsa-row" hidden>Servidor de sello de tiempo <input id="tsa" value="http://timestamp.digicert.com"></label>
-    </fieldset>
-    <label class="check pdf-only"><input type="checkbox" id="lt"> Validez a largo plazo (guarda el estado del certificado para verificar la firma después de que venza; necesita internet)</label>
+      <div class="side-foot">
+        <label class="field"><span class="cap">PIN de la cédula</span>
+          <input class="input pin" id="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" required></label>
+        <button type="submit" class="primary" id="sign-button" disabled>Firmar</button>
+      </div>
+    </aside>
 
-    <label>PIN <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" required></label>
-    <button type="submit" class="primary" id="sign-button" disabled>Firmar</button>
-    <div id="sign-result" role="status"></div>
+    <section class="stage">
+      <div id="sign-result" class="banner" role="status" hidden></div>
+
+      <div id="empty" class="empty">
+        <div class="drop big">
+          <p class="empty-title">Arrastrá acá lo que querés firmar</p>
+          <p class="muted">Los PDF llevan la firma adentro. Cualquier otro archivo se firma en un .p7s aparte.</p>
+          <button type="button" id="pick-input-big">Elegir archivos…</button>
+        </div>
+      </div>
+
+      <div id="detached" class="empty" hidden>
+        <div class="note-card">
+          <p class="empty-title">Este archivo no es un PDF</p>
+          <p>La firma se guarda en <span class="typed" id="detached-name"></span> y el original no cambia. Para verificarla hacen falta los dos archivos juntos.</p>
+          <p class="muted">Motivo, lugar, firma visible y validez a largo plazo sólo aplican a los PDF.</p>
+        </div>
+      </div>
+
+      <div id="preview" class="preview" hidden>
+        <div class="toolbar">
+          <strong id="preview-name"></strong>
+          <span class="pager" id="pager">
+            <button type="button" id="page-prev" aria-label="Página anterior">‹</button>
+            <span id="page-label"></span>
+            <button type="button" id="page-next" aria-label="Página siguiente">›</button>
+          </span>
+          <span class="spacer"></span>
+          <label class="toggle"><input type="checkbox" role="switch" id="visible" checked> Firma visible</label>
+        </div>
+        <div class="page-view" id="page-view">
+          <div class="sheet" id="sheet">
+            <canvas id="page-canvas"></canvas>
+            <div class="sig-box" id="sig-box" tabindex="0" role="group"
+                 aria-label="Recuadro de la firma. Movelo con las flechas; con Mayúsculas cambia el tamaño.">
+              <span>Firmado digitalmente por</span>
+              <strong id="sig-name">tu nombre</strong>
+              <div class="sig-handle" id="sig-handle" aria-hidden="true"></div>
+            </div>
+          </div>
+        </div>
+        <p class="hint" id="placement-hint"></p>
+      </div>
+    </section>
   </form>
 
-  <section id="verify" class="panel" hidden>
-    <div class="row">
-      <button type="button" id="pick-verify">Elegir PDF o firma .p7s…</button>
-      <span id="verify-name" class="muted">o arrastralo acá. No necesita la cédula</span>
-    </div>
-    <div id="verify-result" role="status"></div>
+  <section id="verify" class="workspace" hidden>
+    <aside class="side">
+      <div class="side-scroll">
+        <span class="cap">Verificar una firma</span>
+        <div class="drop big">
+          <p class="empty-title">Arrastrá un PDF firmado o una firma .p7s</p>
+          <button type="button" id="pick-verify">Elegir archivo…</button>
+          <p class="muted">No hace falta la cédula.</p>
+        </div>
+        <span class="cap">Archivo</span>
+        <p id="verify-name" class="typed muted">Ninguno todavía</p>
+      </div>
+    </aside>
+    <section class="stage">
+      <div id="verify-result" class="reports" role="status">
+        <p class="muted">Acá vas a ver quién firmó, cuándo, y si el documento cambió después.</p>
+      </div>
+    </section>
   </section>
 
   <div id="drop-overlay" hidden><p id="drop-text"></p></div>
